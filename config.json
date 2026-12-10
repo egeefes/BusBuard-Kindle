@@ -185,8 +185,7 @@
     "monthly_limit": 1500,
     "per_minute": 5,
     "hours": [
-      "07:30-09:30",
-      "16:30-18:30"
+      "08:00-12:00"
     ],
     "weekdays_only": true,
     "min_interval_seconds": 0,
@@ -214,11 +213,19 @@
     "none": {
       "en": "No service",
       "ga": "Gan seirbhís"
+    },
+    "nodata": {
+      "en": "No data",
+      "ga": "Gan sonraí"
     }
   },
   "touch": {
     "swap_xy": false,
     "flip_x": false,
     "flip_y": false
-  }
+  },
+  "anim_frames": 3,
+  "due_pulse_frame_ms": 380,
+  "pulse_under_stops": 3,
+  "pulse_pause_ms": 2000
 }

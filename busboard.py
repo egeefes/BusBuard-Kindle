@@ -25,6 +25,7 @@ Usage:
   python3 busboard.py transit-setup                 # fill in Transit stop ids in config.json
   python3 busboard.py transit-stops <lat> <lon>     # list Transit stops near a point
 """
+import base64
 import io
 import json
 import logging
@@ -479,10 +480,10 @@ def luas_fetch(stop):
 def luas_departures(line, d, now):
     stop = d.get("luas_stop")
     if not stop or stop not in LUAS_CACHE:
-        return []
+        return None                                    # no data (not "no service")
     fetched, created, dirs = LUAS_CACHE[stop]
     if time.time() - fetched > CFG.get("luas_refresh_seconds", 120) + 120:
-        return []
+        return None
     mps = line.get("minutes_per_stop", 2)
     age = max(0, int((now - created).total_seconds()))
     out = []
@@ -496,6 +497,7 @@ def luas_departures(line, d, now):
 # ==========================================================================
 # Combining sources, rows and UI state
 # ==========================================================================
+NODATA = set()     # (line, direction) whose live source is currently unavailable
 UI = {"dir": {}, "alt": {}, "last_touch": 0.0}  # line -> direction ; row -> L25 override
 
 
@@ -518,6 +520,11 @@ def departures(key, di, now):
     tr = transit_departures(line, d, now)
     if line.get("type") == "luas":
         deps = tr if tr else luas_departures(line, d, now)
+        if deps is None:
+            NODATA.add((key, di))
+            deps = []
+        else:
+            NODATA.discard((key, di))
         if tr:  # Transit has no tram position: estimate stops from minutes
             mps = line.get("minutes_per_stop", 2)
             for x in deps:
@@ -614,8 +621,11 @@ def landscape_size():
     return (h, w) if CFG.get("rotate", 0) in (90, 270) else (w, h)
 
 
+DEFAULT_TEXT = {"nodata": {"en": "No data", "ga": "Gan sonraí"}}
+
+
 def T(key, lang):
-    return CFG["text"][key][lang]
+    return CFG["text"].get(key, DEFAULT_TEXT.get(key, {})).get(lang, key)
 
 
 def fmt_age(a):
@@ -632,6 +642,11 @@ def render(rows, now):
     footer = S(44)
     row_h = (LH - footer) / len(rows)
     c1, c2, c3 = S(16), S(330), S(585)
+    GEOM["rows"] = [(int(i * row_h), int((i + 1) * row_h)) for i in range(len(rows))]
+    GEOM["col2"] = (c2 - S(8), c3 - S(24))
+    GEOM["col3"] = (c3 - S(8), LW - S(12))
+    GEOM["due"] = [False] * len(rows)
+    GEOM["near"] = [False] * len(rows)
 
     for i, row in enumerate(rows):
         y = int(i * row_h)
@@ -674,12 +689,16 @@ def render(rows, now):
         mid = lambda col, w: (col[0] + col[1]) / 2 - w / 2
         fu, fsup = font(S(26)), font(S(34), True)
         if not first:
-            f = fit_font(dr, T("none", lang), col2[1] - col2[0] - S(20), S(34), False)
-            w = dr.textlength(T("none", lang), font=f)
-            dr.text((mid(col2, w), base), T("none", lang), font=f, fill=90, anchor="ls")
+            msg = T("nodata", lang) if (row["key"], row["dir"]) in NODATA else T("none", lang)
+            f = fit_font(dr, msg, col2[1] - col2[0] - S(20), S(34), False)
+            w = dr.textlength(msg, font=f)
+            dr.text((mid(col2, w), base), msg, font=f, fill=90, anchor="ls")
         else:
             mins = max(0, int((first["eta"] - now).total_seconds() // 60))
             due = not first["cancelled"] and (mins == 0 or (first["stops"] == 0 and not first["approx"]))
+            GEOM["due"][i] = due
+            GEOM["near"][i] = (not first["cancelled"] and first["stops"] is not None
+                               and first["stops"] < CFG.get("pulse_under_stops", 3))
             sup = None
             if nxt:
                 sup = str(max(0, int((nxt["eta"] - now).total_seconds() // 60)))
@@ -745,14 +764,187 @@ def render(rows, now):
     dr.text((S(16), fy + footer // 2), STATUS.get("text", ""), font=ff, fill=0, anchor="lm")
     dr.text((LW - S(16), fy + footer // 2), now.strftime("%H:%M"), font=font(S(26), True), fill=0, anchor="rm")
 
-    rot = CFG.get("rotate", 0)
-    return img.rotate(rot, expand=True) if rot else img
+    return img  # landscape; redraw() rotates it for the Kindle
 
 
 # ==========================================================================
 # Versions + diff (partial refresh)
 # ==========================================================================
 STATUS = {"text": ""}
+GEOM = {"rows": [], "col2": (0, 0), "due": []}
+LAST = {"land": None, "rows": None}   # previous landscape image + (key, dir) per row
+ANIM_REQ = []                          # requested by touches: ("hslide", row, dir) / ("vslide", row)
+ANIMS = deque(maxlen=20)               # {"id", "t", "kindle": [(png, x, y, w, h, wave)], "land": [...]}
+ANIM_SEQ = {"n": 0}
+PULSE = {}                             # row -> last pulse epoch
+
+
+def bw(img):
+    """1-bit look for fast e-ink waveforms (DU/A2 can only do black and white)."""
+    return img.point(lambda p: 0 if p < 140 else 255)
+
+
+def land_to_portrait_box(x0, y0, x1, y1):
+    LW, LH = landscape_size()
+    rot = CFG.get("rotate", 0)
+    if rot == 90:
+        return y0, LW - x1, y1 - y0, x1 - x0
+    if rot == 270:
+        return LH - y1, x0, y1 - y0, x1 - x0
+    return x0, y0, x1 - x0, y1 - y0
+
+
+def slide_frames(old, new, axis, direction, steps):
+    """Frames of `old` sliding out and `new` sliding in (same size crops)."""
+    W, H = new.size
+    out = []
+    for k in range(1, steps + 1):
+        f = Image.new("L", (W, H), 255)
+        t = k / (steps + 1)
+        if axis == "x":
+            off = int(t * W) * direction
+            f.paste(old, (off, 0))
+            f.paste(new, (off - direction * W, 0))
+        else:
+            off = int(t * H)
+            f.paste(old, (0, -off))
+            f.paste(new, (0, H - off))
+        out.append(bw(f))
+    return out
+
+
+def fade(img, a):
+    """Lighten dark pixels toward white: a=0 unchanged, a=1 white."""
+    return img.point(lambda p: int(255 - (255 - p) * (1 - a)))
+
+
+def add_anim(box, frames, final, ms=180, wave="DU"):
+    """box in landscape px; frames = fast B/W frames; final = clean last frame."""
+    x0, y0, x1, y1 = box
+    rot = CFG.get("rotate", 0)
+    LW, LH = landscape_size()
+    px, py, pw, ph = land_to_portrait_box(x0, y0, x1, y1)
+    kindle, land = [], []
+    for img, wave in [(f, wave) for f in frames] + [(final, "AUTO")]:
+        b1 = io.BytesIO()
+        (img.rotate(rot, expand=True) if rot else img).save(b1, "PNG")
+        kindle.append((b1.getvalue(), px, py, pw, ph, wave))
+        land.append((_png(img), x0 / LW, y0 / LH, (x1 - x0) / LW, (y1 - y0) / LH))
+    ANIM_SEQ["n"] += 1
+    ANIMS.append({"id": ANIM_SEQ["n"], "t": time.time(), "kindle": kindle, "land": land, "ms": ms})
+
+
+def _png(img):
+    b = io.BytesIO()
+    img.save(b, "PNG")
+    return b.getvalue()
+
+
+def make_anims(old_land, new_land, rows):
+    """Called from redraw() with the previous and new landscape images."""
+    if old_land is None or old_land.size != new_land.size:
+        ANIM_REQ.clear()
+        return
+    LW, _ = landscape_size()
+    steps = CFG.get("anim_frames", 3)
+    touched = set()
+    while ANIM_REQ:
+        req = ANIM_REQ.pop(0)
+        r = req[1]
+        if r >= len(GEOM["rows"]):
+            continue
+        y0, y1 = GEOM["rows"][r]
+        box = (0, y0 + 2, LW, y1 - 2)
+        o, n = old_land.crop(box), new_land.crop(box)
+        if req[0] == "hslide":
+            add_anim(box, slide_frames(o, n, "x", req[2], steps), n)
+        else:
+            add_anim(box, slide_frames(o, n, "y", -1, steps), n)
+        touched.add(r)
+        PULSE[r] = time.time()
+    prev_rows = LAST["rows"] or []
+    for r, (y0, y1) in enumerate(GEOM["rows"]):
+        if r in touched or not GEOM["due"][r]:
+            continue
+        if CFG["lines"].get(rows[r]["key"], {}).get("type") == "luas":
+            continue                                   # no Due roll on the Luas row
+        same_row = r < len(prev_rows) and prev_rows[r][:2] == (rows[r]["key"], rows[r]["dir"])
+        x0, x1 = GEOM["col2"]
+        box = (x0, y0 + S_(12), x1, y1 - S_(12))
+        o, n = old_land.crop(box), new_land.crop(box)
+        if GEOM["due"][r] and same_row and not prev_rows[r][2]:   # just became Due -> roll up
+            add_anim(box, slide_frames(o, n, "y", -1, steps), n)
+            PULSE[r] = time.time()
+
+
+
+PULSES = {}        # key -> {"kindle": [png], "land": [png], "box": (x, y, w, h), "lbox": fractions, "phase": n}
+PULSE_NOW = []     # keys pulsing right now
+
+
+def build_pulses(land):
+    """Continuous 'breathing' for Due minutes and for buses < N stops away. The
+    Kindle/browser loop these frames between updates; keys change when content does."""
+    import hashlib
+    levels = [0.3, 0.55, 0.75, 0.55, 0.3, 0.0]   # last = clean original
+    LW, LH = landscape_size()
+    rot = CFG.get("rotate", 0)
+    now_keys = []
+    keys_by_row = [x[0] for x in (LAST["rows"] or [])]
+    for r, (y0, y1) in enumerate(GEOM["rows"]):
+        if r < len(keys_by_row) and CFG["lines"].get(keys_by_row[r], {}).get("type") == "luas":
+            continue                                   # no pulsing on the Luas row
+        for kind, flag, col, phase in (("due", GEOM["due"], GEOM["col2"], 0),
+                                       ("near", GEOM["near"], GEOM["col3"], 0)):   # same beat
+            if not flag[r]:
+                continue
+            box = (col[0], y0 + S_(12), col[1], y1 - S_(12))
+            crop = land.crop(box)
+            key = hashlib.md5(crop.tobytes() + repr((box, kind)).encode()).hexdigest()[:10]
+            if key not in PULSES:
+                frames = [fade(crop, a) for a in levels]
+                PULSES[key] = {
+                    "kindle": [_png(f.rotate(rot, expand=True) if rot else f) for f in frames],
+                    "land": [_png(f) for f in frames],
+                    "box": land_to_portrait_box(*box),
+                    "lbox": (box[0] / LW, box[1] / LH, (box[2] - box[0]) / LW, (box[3] - box[1]) / LH),
+                    "phase": phase, "t": time.time()}
+            now_keys.append(key)
+    PULSE_NOW[:] = now_keys
+    for k in [k for k in PULSES if k not in now_keys and time.time() - PULSES[k]["t"] > 120]:
+        del PULSES[k]
+
+
+def pause_steps():
+    return max(0, round(CFG.get("pulse_pause_ms", 2000) / CFG.get("due_pulse_frame_ms", 380)))
+
+
+def pulse_lines():
+    ms = CFG.get("due_pulse_frame_ms", 380)
+    out = []
+    for k in PULSE_NOW:
+        p = PULSES[k]
+        x, y, w, h = p["box"]
+        out.append(f"pulse {k} {len(p['kindle'])} {x} {y} {w} {h} {ms * 1000} {p['phase']} {pause_steps()}\n")
+    return "".join(out)
+
+
+def S_(n):
+    return int(round(n * landscape_size()[1] / 600))
+
+
+def anim_lines(since):
+    if since < 0:
+        return f"anims {ANIM_SEQ['n']}\n"
+    out = [f"anims {ANIM_SEQ['n']}\n"]
+    for a in ANIMS:
+        if a["id"] > since and time.time() - a["t"] < 25:
+            out.append(f"anim {a['id']} {len(a['kindle'])}\n")
+            for i, (_png_, x, y, w, h, wave) in enumerate(a["kindle"]):
+                out.append(f"f {i} {x} {y} {w} {h} {wave} {a.get('ms', 180) * 1000}\n")
+    return "".join(out)
+
+
 HIST = {}         # version -> portrait image
 CUR = {"v": 0, "png": b"", "json": b"{}"}
 LOCK = threading.RLock()
@@ -763,7 +955,20 @@ def redraw(now=None):
     with LOCK:
         maybe_reset()
         rows = board_data(now)
-        img = render(rows, now)
+        land = render(rows, now)
+        try:
+            make_anims(LAST["land"], land, rows)
+        except Exception:
+            log.exception("animation failed")
+            ANIM_REQ.clear()
+        LAST["land"] = land
+        try:
+            build_pulses(land)
+        except Exception:
+            log.exception("pulse failed")
+        LAST["rows"] = [(r["key"], r["dir"], GEOM["due"][i]) for i, r in enumerate(rows)]
+        rot = CFG.get("rotate", 0)
+        img = land.rotate(rot, expand=True) if rot else land
         prev = HIST.get(CUR["v"])
         if prev is None or ImageChops.difference(prev, img).getbbox():
             CUR["v"] += 1
@@ -826,19 +1031,20 @@ def changed_boxes(a, b, tile=40, pad=4):
     return [(x0, y0, x1 - x0, y1 - y0) for x0, y0, x1, y1 in boxes]
 
 
-def update_reply(have):
+def update_reply(have, anim_since=-1):
     with LOCK:
         v = CUR["v"]
+        anims = anim_lines(anim_since) + pulse_lines()
         if have == v:
-            return f"same {v}\n"
+            return f"same {v}\n" + anims
         old, new = HIST.get(have), HIST.get(v)
         if old is None or new is None:
-            return f"full {v}\n"
+            return f"full {v}\n" + anims
         boxes = changed_boxes(old, new)
         area = sum(w * h for _x, _y, w, h in boxes)
         if area > 0.6 * new.size[0] * new.size[1] or len(boxes) > 12:
-            return f"full {v}\n"
-        return f"patch {v}\n" + "".join(f"box {x} {y} {w} {h}\n" for x, y, w, h in boxes)
+            return f"full {v}\n" + anims
+        return f"patch {v}\n" + "".join(f"box {x} {y} {w} {h}\n" for x, y, w, h in boxes) + anims
 
 
 # ==========================================================================
@@ -882,8 +1088,10 @@ def handle_touch(q):
             key = row_line(row, now)
             n = len(CFG["lines"][key]["directions"])
             UI["dir"][key] = (cur_dir(key) + (1 if lx1 > lx0 else -1)) % n
+            ANIM_REQ.append(("hslide", row, 1 if lx1 > lx0 else -1))
     elif g == "dtap" and CFG["rows"][row].get("alt"):
         UI["alt"][row] = not UI["alt"].get(row)
+        ANIM_REQ.append(("vslide", row))
     elif g == "lpress":
         key = row_line(row, now)
         line = CFG["lines"][key]
@@ -971,18 +1179,37 @@ def poll_loop(nta_key, transit_key, budget):
 # ==========================================================================
 PREVIEW = b"""<!doctype html><meta name=viewport content="width=device-width"><title>Bus board</title>
 <body style="margin:0;background:#777;display:grid;place-items:center;min-height:100vh;font-family:sans-serif;color:#fff">
-<img id=b src="/landscape.png" draggable=false style="max-height:85vh;max-width:95vw;box-shadow:0 2px 12px #0006;cursor:pointer;user-select:none;touch-action:none">
-<p>Double-click the bottom row: LUAS/116 &harr; L25 &middot; Drag left/right on a row: other direction &middot; Hold a bus row: Transit for 10 min &middot; <a style="color:#fff" href="/board.json">board.json</a></p>
+<canvas id=c style="max-height:85vh;max-width:95vw;box-shadow:0 2px 12px #0006;cursor:pointer;touch-action:none;background:#fff"></canvas>
+<p style="text-align:center">Drag left/right on a row: other direction &middot; Double-click the bottom row: LUAS/116 &harr; L25
+&middot; Hold a bus row: Transit for 10 min &middot; <a style="color:#fff" href="/board.json">board.json</a></p>
 <script>
-const r=()=>{b.src='/landscape.png?'+Date.now()};setInterval(r,10000);
-const pt=e=>{const q=b.getBoundingClientRect();return[(e.clientX-q.left)/q.width,(e.clientY-q.top)/q.height]};
+const c=document.getElementById('c'),x=c.getContext('2d');let upto=-1,busy=false;
+const load=s=>new Promise(r=>{const i=new Image();i.onload=()=>r(i);i.src=s});
+async function full(){if(busy)return;const i=await load('/landscape.png?'+Date.now());if(busy)return;
+ if(c.width!==i.width){c.width=i.width;c.height=i.height}x.drawImage(i,0,0)}
+const sleep=m=>new Promise(r=>setTimeout(r,m));
+async function anims(){const j=await (await fetch('/panim?since='+upto)).json();
+ if(upto<0){upto=j.upto;return}upto=j.upto;if(!j.anims.length)return;busy=true;
+ for(const fr of j.anims){const imgs=await Promise.all(fr.map(f=>load(f.src)));
+  for(let k=0;k<fr.length;k++){const f=fr[k];x.drawImage(imgs[k],f.x*c.width,f.y*c.height,f.w*c.width,f.h*c.height);await sleep(f.ms||180)}}
+ busy=false;full()}
+let pulses=[],pimgs={},step=0,pms=380,ptimer=null,ppause=0;
+async function getPulses(){const j=await (await fetch('/pulses')).json();pulses=j.pulses;ppause=j.pause||0;
+ for(const p of pulses)if(!pimgs[p.key])pimgs[p.key]=await Promise.all([...Array(p.n).keys()].map(i=>load(`/pframe?key=${p.key}&i=${i}&land=1`)));
+ if(j.ms!==pms||!ptimer){pms=j.ms;clearInterval(ptimer);ptimer=setInterval(tick,pms)}}
+function tick(){if(busy||!c.width)return;step++;for(const p of pulses){const fr=pimgs[p.key];if(!fr)continue;
+ const k=(step+p.phase)%(p.n+ppause);if(k>=p.n)continue;
+ x.drawImage(fr[k],p.x*c.width,p.y*c.height,p.w*c.width,p.h*c.height)}}
+full();anims();getPulses();setInterval(full,10000);setInterval(anims,1500);setInterval(getPulses,3000);
+const pt=e=>{const q=c.getBoundingClientRect();return[(e.clientX-q.left)/q.width,(e.clientY-q.top)/q.height]};
+const touch=u=>fetch(u).then(()=>anims());
 let d=null,lp=null,fired=false;
-b.addEventListener('pointerdown',e=>{d=pt(e);fired=false;clearTimeout(lp);
- lp=setTimeout(()=>{fired=true;fetch(`/touch?g=lpress&lx0=${d[0]}&ly0=${d[1]}`).then(r)},700)});
-b.addEventListener('pointermove',e=>{if(d){const m=pt(e);if(Math.hypot(m[0]-d[0],m[1]-d[1])>0.02)clearTimeout(lp)}});
-b.addEventListener('pointerup',e=>{clearTimeout(lp);if(!d||fired){d=null;return}const u=pt(e);
- if(Math.abs(u[0]-d[0])>0.08)fetch(`/touch?g=swipe&lx0=${d[0]}&ly0=${d[1]}&lx1=${u[0]}&ly1=${u[1]}`).then(r);d=null});
-b.addEventListener('dblclick',e=>{const p=pt(e);fetch(`/touch?g=dtap&lx0=${p[0]}&ly0=${p[1]}`).then(r)});
+c.addEventListener('pointerdown',e=>{d=pt(e);fired=false;clearTimeout(lp);
+ lp=setTimeout(()=>{fired=true;touch(`/touch?g=lpress&lx0=${d[0]}&ly0=${d[1]}`)},700)});
+c.addEventListener('pointermove',e=>{if(d){const m=pt(e);if(Math.hypot(m[0]-d[0],m[1]-d[1])>0.02)clearTimeout(lp)}});
+c.addEventListener('pointerup',e=>{clearTimeout(lp);if(!d||fired){d=null;return}const u=pt(e);
+ if(Math.abs(u[0]-d[0])>0.08)touch(`/touch?g=swipe&lx0=${d[0]}&ly0=${d[1]}&lx1=${u[0]}&ly1=${u[1]}`);d=null});
+c.addEventListener('dblclick',e=>{const p=pt(e);touch(`/touch?g=dtap&lx0=${p[0]}&ly0=${p[1]}`)});
 </script>"""
 
 
@@ -1019,10 +1246,42 @@ class Handler(BaseHTTPRequestHandler):
                 img.save(buf, "PNG")
             self._send(buf.getvalue(), "image/png")
         elif u.path == "/update":
-            self._send(update_reply(have).encode(), "text/plain")
+            self._send(update_reply(have, int(q.get("anim", ["-1"])[0] or -1)).encode(), "text/plain")
         elif u.path == "/touch":
             handle_touch(q)
-            self._send(update_reply(have).encode(), "text/plain")
+            self._send(update_reply(have, int(q.get("anim", ["-1"])[0] or -1)).encode(), "text/plain")
+        elif u.path == "/frame":
+            aid, i = int(q["id"][0]), int(q["i"][0])
+            a = next((a for a in ANIMS if a["id"] == aid), None)
+            if a is None or not 0 <= i < len(a["kindle"]):
+                self.send_error(410)
+                return
+            self._send(a["kindle"][i][0], "image/png")
+        elif u.path == "/pframe":
+            p = PULSES.get(q.get("key", [""])[0])
+            i = int(q.get("i", ["0"])[0])
+            if p is None or not 0 <= i < len(p["kindle"]):
+                self.send_error(410)
+                return
+            self._send(p["land" if "land" in q else "kindle"][i], "image/png")
+        elif u.path == "/pulses":
+            with LOCK:
+                lst = [{"key": k, "n": len(PULSES[k]["land"]), "phase": PULSES[k]["phase"],
+                        "x": PULSES[k]["lbox"][0], "y": PULSES[k]["lbox"][1],
+                        "w": PULSES[k]["lbox"][2], "h": PULSES[k]["lbox"][3]} for k in PULSE_NOW]
+            self._send(json.dumps({"ms": CFG.get("due_pulse_frame_ms", 380), "pause": pause_steps(),
+                                   "pulses": lst}).encode(),
+                       "application/json")
+        elif u.path == "/panim":  # browser preview animations
+            since = int(q.get("since", ["-1"])[0] or -1)
+            out = {"upto": ANIM_SEQ["n"], "anims": []}
+            if since >= 0:
+                for a in list(ANIMS):
+                    if a["id"] > since and time.time() - a["t"] < 25:
+                        out["anims"].append([{"src": "data:image/png;base64," + base64.b64encode(png).decode(),
+                                              "x": x, "y": y, "w": w, "h": h, "ms": a.get("ms", 180)}
+                                             for png, x, y, w, h in a["land"]])
+            self._send(json.dumps(out).encode(), "application/json")
         elif u.path == "/tile":
             g = lambda k: int(q[k][0])
             with LOCK:

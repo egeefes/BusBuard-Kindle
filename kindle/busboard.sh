@@ -14,6 +14,7 @@ export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH
 BASE="http://busboard.egeefes.com:8080"   # your server
 INTERVAL=10
 FULL_EVERY=60
+FRAME_US=120000     # pause between animation frames (microseconds)
 DIR=/mnt/us/busboard
 
 FBINK=""
@@ -25,6 +26,8 @@ done
 echo $$ > /tmp/busboard.pid
 echo -1 > /tmp/bb.ver
 echo 0 > /tmp/bb.count
+echo -1 > /tmp/bb.anim
+: > /tmp/bb.pulses; rm -f /tmp/bbp.*.png
 
 cleanup() { kill $TOUCH_PID 2>/dev/null; rmdir /tmp/bb.lock 2>/dev/null; start lab126_gui 2>/dev/null; exit 0; }
 trap cleanup INT TERM
@@ -49,15 +52,87 @@ full() {   # full VERSION FLASH
     draw /tmp/bb.png 0 0 "$2"
 }
 
-# sync PATH-AND-QUERY : ask the server, apply the answer
+# play_anims REPLYFILE : download every frame first, then play them back to back
+play_anims() {
+    [ -n "$FBINK" ] || return
+    grep -q '^anim ' "$1" || return
+    awk '/^anim /{id=$2} /^f /{print id, $2, $3, $4, $5, $6, $7, $8}' "$1" > /tmp/bb.frames
+    while read -r ID I X Y W H WAVE US; do
+        wget -q -T 5 -O "/tmp/bb.f$ID.$I.png" "$BASE/frame?id=$ID&i=$I" || return
+    done < /tmp/bb.frames
+    while read -r ID I X Y W H WAVE US; do
+        if [ "$WAVE" = AUTO ]; then
+            "$FBINK" -q -g file="/tmp/bb.f$ID.$I.png",x="$X",y="$Y"
+        else
+            "$FBINK" -q -W "$WAVE" -g file="/tmp/bb.f$ID.$I.png",x="$X",y="$Y"
+            [ "${US:-0}" -gt "$FRAME_US" ] 2>/dev/null || US=$FRAME_US
+            usleep "$US" 2>/dev/null || sleep 1
+        fi
+    done < /tmp/bb.frames
+    rm -f /tmp/bb.f*.png
+}
+
+# update_pulses REPLYFILE : fetch frames for new pulses, drop old ones
+update_pulses() {
+    grep '^pulse ' "$1" > /tmp/bb.pulses.new 2>/dev/null
+    if [ -n "$FBINK" ]; then
+        while read -r _ KEY N X Y W H US PH P; do
+            j=0
+            while [ $j -lt "$N" ]; do
+                [ -s "/tmp/bbp.$KEY.$j.png" ] || wget -q -T 5 -O "/tmp/bbp.$KEY.$j.png" "$BASE/pframe?key=$KEY&i=$j"
+                j=$((j + 1))
+            done
+        done < /tmp/bb.pulses.new
+    fi
+    mv /tmp/bb.pulses.new /tmp/bb.pulses
+    for f in /tmp/bbp.*.png; do
+        [ -e "$f" ] || continue
+        k=${f#/tmp/bbp.}; k=${k%%.*}
+        grep -q " $k " /tmp/bb.pulses || rm -f "$f"
+    done
+}
+
+# idle SECONDS : wait, animating any pulses ("breathing" Due / near-stop boxes)
+idle() {
+    END=$(( $(date +%s) + $1 ))
+    if [ -z "$FBINK" ]; then sleep "$1"; return; fi
+    STEP=0
+    while [ "$(date +%s)" -lt "$END" ]; do
+        if [ ! -s /tmp/bb.pulses ]; then sleep 1; continue; fi
+        US=$(awk '{print $8; exit}' /tmp/bb.pulses)
+        lock
+        while read -r _ KEY N X Y W H _US PH P; do
+            j=$(( (STEP + PH) % (N + ${P:-0}) ))
+            [ $j -lt "$N" ] || continue          # resting between pulses: draw nothing
+            [ -s "/tmp/bbp.$KEY.$j.png" ] && "$FBINK" -q -W GL16 -g file="/tmp/bbp.$KEY.$j.png",x="$X",y="$Y"
+        done < /tmp/bb.pulses
+        unlock
+        STEP=$((STEP + 1))
+        usleep "${US:-380000}" 2>/dev/null || sleep 1
+    done
+    # leave every pulsing box clean (last frame = the normal picture)
+    if [ -s /tmp/bb.pulses ]; then
+        lock
+        while read -r _ KEY N X Y W H _US PH P; do
+            j=$((N - 1))
+            [ -s "/tmp/bbp.$KEY.$j.png" ] && "$FBINK" -q -g file="/tmp/bbp.$KEY.$j.png",x="$X",y="$Y"
+        done < /tmp/bb.pulses
+        unlock
+    fi
+}
+
+# sync PATH-AND-QUERY : ask the server, play animations, apply the answer
 sync() {
     lock
-    V=$(cat /tmp/bb.ver); N=$(cat /tmp/bb.count)
+    V=$(cat /tmp/bb.ver); N=$(cat /tmp/bb.count); A=$(cat /tmp/bb.anim)
     case "$1" in *\?*) SEP='&';; *) SEP='?';; esac
-    if ! wget -q -T 10 -O /tmp/bb.txt "$BASE$1${SEP}have=$V"; then unlock; return; fi
+    if ! wget -q -T 10 -O /tmp/bb.txt "$BASE$1${SEP}have=$V&anim=$A"; then unlock; return; fi
     read -r KIND NEWV < /tmp/bb.txt
+    UPTO=$(awk '/^anims /{print $2; exit}' /tmp/bb.txt)
+    [ "$A" -ge 0 ] 2>/dev/null && play_anims /tmp/bb.txt
+    [ -n "$UPTO" ] && echo "$UPTO" > /tmp/bb.anim
+    update_pulses /tmp/bb.txt
     case "$KIND" in
-        same) unlock; return ;;
         full|patch) ;;
         *) unlock; return ;;
     esac
@@ -96,10 +171,11 @@ if [ -x "$DIR/touchd" ]; then
 fi
 
 # First draw: full flash.
-lock; V=$(wget -q -T 10 -O - "$BASE/update?have=-1" | awk '{print $2; exit}')
+lock; wget -q -T 10 -O /tmp/bb.txt "$BASE/update?have=-1&anim=-1"
+V=$(awk '{print $2; exit}' /tmp/bb.txt); awk '/^anims /{print $2; exit}' /tmp/bb.txt > /tmp/bb.anim
 [ -n "$V" ] && full "$V" 1 && echo "$V" > /tmp/bb.ver; unlock
 
 while true; do
-    sleep "$INTERVAL"
+    idle "$INTERVAL"
     sync "/update"
 done
