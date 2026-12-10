@@ -6,8 +6,10 @@
 #   double-tap the bottom row = toggle LUAS/116 <-> L25, single tap = refresh now,
 #   long press a bus row = use Transit for that stop for 10 min
 #
-# Start (over SSH):  nohup sh /mnt/us/busboard/busboard.sh > /tmp/busboard.log 2>&1 &
-# Stop:             kill $(cat /tmp/busboard.pid); start lab126_gui
+# Normally started at boot by /etc/upstart/busboard.conf (install-autostart.sh),
+# which also restarts it if it ever exits.
+# Start by hand:  nohup sh /mnt/us/busboard/busboard.sh > /tmp/busboard.log 2>&1 &
+# Pause (until reboot) and get the normal Kindle back:  sh /mnt/us/busboard/stop.sh
 
 export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH
 
@@ -24,12 +26,16 @@ done
 [ -z "$FBINK" ] && echo "FBInk not found - using eips, full-screen redraws only"
 
 echo $$ > /tmp/busboard.pid
+rmdir /tmp/bb.lock 2>/dev/null          # stale lock from a previous run
+rm -f /tmp/bb.failsince /tmp/bb.offline /tmp/busboard.stop
+echo 0 > /tmp/bb.lastkick
 echo -1 > /tmp/bb.ver
 echo 0 > /tmp/bb.count
 echo -1 > /tmp/bb.anim
 : > /tmp/bb.pulses; rm -f /tmp/bbp.*.png
 
-cleanup() { kill $TOUCH_PID 2>/dev/null; rmdir /tmp/bb.lock 2>/dev/null; start lab126_gui 2>/dev/null; exit 0; }
+cleanup() { kill $TOUCH_PID 2>/dev/null; killall touchd 2>/dev/null; rmdir /tmp/bb.lock 2>/dev/null
+            start lab126_gui 2>/dev/null; exit 0; }
 trap cleanup INT TERM
 
 # Stop the Kindle UI so it doesn't draw over us; keep the screen on.
@@ -98,7 +104,7 @@ idle() {
     if [ -z "$FBINK" ]; then sleep "$1"; return; fi
     STEP=0
     while [ "$(date +%s)" -lt "$END" ]; do
-        if [ ! -s /tmp/bb.pulses ]; then sleep 1; continue; fi
+        if [ ! -s /tmp/bb.pulses ] || [ -f /tmp/bb.offline ]; then sleep 1; continue; fi
         US=$(awk '{print $8; exit}' /tmp/bb.pulses)
         lock
         while read -r _ KEY N X Y W H _US PH P; do
@@ -126,8 +132,16 @@ sync() {
     lock
     V=$(cat /tmp/bb.ver); N=$(cat /tmp/bb.count); A=$(cat /tmp/bb.anim)
     case "$1" in *\?*) SEP='&';; *) SEP='?';; esac
-    if ! wget -q -T 10 -O /tmp/bb.txt "$BASE$1${SEP}have=$V&anim=$A"; then unlock; return; fi
+    if ! wget -q -T 10 -O /tmp/bb.txt "$BASE$1${SEP}have=$V&anim=$A"; then
+        [ -f /tmp/bb.failsince ] || date +%s > /tmp/bb.failsince
+        unlock; return
+    fi
+    rm -f /tmp/bb.failsince
     read -r KIND NEWV < /tmp/bb.txt
+    if [ -f /tmp/bb.offline ]; then           # back online: redraw everything
+        rm -f /tmp/bb.offline
+        KIND=full; NEWV=${NEWV:-$V}
+    fi
     UPTO=$(awk '/^anims /{print $2; exit}' /tmp/bb.txt)
     [ "$A" -ge 0 ] 2>/dev/null && play_anims /tmp/bb.txt
     [ -n "$UPTO" ] && echo "$UPTO" > /tmp/bb.anim
@@ -159,23 +173,61 @@ sync() {
 
 # Touch handling in the background.
 if [ -x "$DIR/touchd" ]; then
-    "$DIR/touchd" | while read -r G A B C D; do
-        case "$G" in
-            tap)   sync "/update" ;;
-            dtap)  sync "/touch?g=dtap&x0=$A&y0=$B" ;;
-            swipe) sync "/touch?g=swipe&x0=$A&y0=$B&x1=$C&y1=$D" ;;
-            lpress) sync "/touch?g=lpress&x0=$A&y0=$B" ;;
-        esac
+    while true; do                          # restart touchd if it ever dies
+        "$DIR/touchd" | while read -r G A B C D; do
+            case "$G" in
+                tap)   sync "/update" ;;
+                dtap)  sync "/touch?g=dtap&x0=$A&y0=$B" ;;
+                swipe) sync "/touch?g=swipe&x0=$A&y0=$B&x1=$C&y1=$D" ;;
+                lpress) sync "/touch?g=lpress&x0=$A&y0=$B" ;;
+            esac
+        done
+        sleep 5
     done &
     TOUCH_PID=$!
 fi
+
+# offline_check : banner after 2 min without the server, kick Wi-Fi every 5 min
+offline_check() {
+    [ -f /tmp/bb.failsince ] || return
+    NOW=$(date +%s); SINCE=$(cat /tmp/bb.failsince)
+    if [ $((NOW - SINCE)) -ge 120 ] && [ ! -f /tmp/bb.offline ] && [ -s "$DIR/offline.png" ]; then
+        lock
+        read -r OX OY < "$DIR/offline.pos" 2>/dev/null
+        draw "$DIR/offline.png" "${OX:-0}" "${OY:-0}" 0
+        touch /tmp/bb.offline
+        unlock
+    fi
+    LAST=$(cat /tmp/bb.lastkick)
+    if [ $((NOW - SINCE)) -ge 300 ] && [ $((NOW - LAST)) -ge 300 ]; then
+        echo "$(date) no server for $((NOW - SINCE))s - restarting Wi-Fi"
+        lipc-set-prop com.lab126.wifid enable 0 2>/dev/null; sleep 5
+        lipc-set-prop com.lab126.wifid enable 1 2>/dev/null
+        echo "$NOW" > /tmp/bb.lastkick
+    fi
+}
+
+# housekeeping : every ~10 min keep the screen awake, refresh the offline banner, trim the log
+housekeeping() {
+    lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null
+    wget -q -T 10 -O "$DIR/offline.png.new" "$BASE/offline.png" && mv "$DIR/offline.png.new" "$DIR/offline.png"
+    wget -q -T 10 -O "$DIR/offline.pos.new" "$BASE/offline.pos" && mv "$DIR/offline.pos.new" "$DIR/offline.pos"
+    rm -f "$DIR/offline.png.new" "$DIR/offline.pos.new"
+    [ -f /tmp/busboard.log ] && [ "$(wc -c < /tmp/busboard.log)" -gt 1000000 ] && : > /tmp/busboard.log
+}
 
 # First draw: full flash.
 lock; wget -q -T 10 -O /tmp/bb.txt "$BASE/update?have=-1&anim=-1"
 V=$(awk '{print $2; exit}' /tmp/bb.txt); awk '/^anims /{print $2; exit}' /tmp/bb.txt > /tmp/bb.anim
 [ -n "$V" ] && full "$V" 1 && echo "$V" > /tmp/bb.ver; unlock
 
-while true; do
+housekeeping
+LOOPS=0
+while [ ! -f /tmp/busboard.stop ]; do
     idle "$INTERVAL"
     sync "/update"
+    offline_check
+    LOOPS=$((LOOPS + 1))
+    [ $((LOOPS % 60)) -eq 0 ] && housekeeping
 done
+cleanup

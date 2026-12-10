@@ -929,6 +929,20 @@ def pulse_lines():
     return "".join(out)
 
 
+def offline_banner():
+    """Footer-sized 'offline' strip, pre-rotated for the Kindle, plus where to draw it."""
+    LW, LH = landscape_size()
+    fh = S_(44)
+    img = Image.new("L", (LW, fh), 255)
+    dr = ImageDraw.Draw(img)
+    dr.rectangle((0, 0, LW - 1, fh - 1), fill=0)
+    dr.text((S_(16), fh // 2), "⚠ Offline – times may be out of date · As líne", font=font(S_(22), True),
+            fill=255, anchor="lm")
+    rot = CFG.get("rotate", 0)
+    x, y, w, h = land_to_portrait_box(0, LH - fh, LW, LH)
+    return _png(img.rotate(rot, expand=True) if rot else img), f"{x} {y}\n"
+
+
 def S_(n):
     return int(round(n * landscape_size()[1] / 600))
 
@@ -1138,10 +1152,32 @@ def update_status(now):
     STATUS["text"] = text
 
 
+HEARTBEAT = {"t": time.time()}
+
+
 def poll_loop(nta_key, transit_key, budget):
-    interval = CFG.get("poll_seconds", 30)
     while True:
+        try:
+            poll_once(nta_key, transit_key, budget)
+        except Exception:
+            log.exception("poll loop error - continuing")
+            time.sleep(5)
+
+
+def watchdog():
+    """If the poll loop ever stops, exit so systemd restarts the whole server."""
+    while True:
+        time.sleep(30)
+        if time.time() - HEARTBEAT["t"] > 180:
+            log.error("poll loop stalled for %ds - exiting for a clean restart", time.time() - HEARTBEAT["t"])
+            os._exit(1)
+
+
+def poll_once(nta_key, transit_key, budget):
+    interval = CFG.get("poll_seconds", 30)
+    if True:
         t0 = time.monotonic()
+        HEARTBEAT["t"] = time.time()
         errs = []
         err = nta_tick(nta_key)
         if err:
@@ -1235,6 +1271,12 @@ class Handler(BaseHTTPRequestHandler):
             buf = io.BytesIO()
             img.save(buf, "PNG")
             self._send(buf.getvalue(), "image/png")
+        elif u.path in ("/offline.png", "/offline.pos"):
+            png, pos = offline_banner()
+            if u.path == "/offline.png":
+                self._send(png, "image/png")
+            else:
+                self._send(pos.encode(), "text/plain")
         elif u.path == "/landscape.png":  # upright view for browsers
             with LOCK:
                 img = HIST.get(CUR["v"])
@@ -1388,6 +1430,7 @@ def main():
     STATUS["text"] = "Starting…"
     redraw()
     threading.Thread(target=poll_loop, args=(nta_key, transit_key, budget), daemon=True).start()
+    threading.Thread(target=watchdog, daemon=True).start()
     port = CFG.get("port", 8080)
     log.info("Serving on http://0.0.0.0:%d/", port)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
