@@ -1,0 +1,224 @@
+{
+  "screen": [
+    600,
+    800
+  ],
+  "rotate": 90,
+  "port": 8080,
+  "poll_seconds": 10,
+  "reset_after_minutes": 5,
+  "nta_min_gap_seconds": 61,
+  "luas_refresh_seconds": 120,
+  "nta_backoff_seconds": 85,
+  "lookahead_minutes": 99,
+  "rows": [
+    {
+      "line": "47"
+    },
+    {
+      "line": "11"
+    },
+    {
+      "auto": [
+        "116",
+        "LUAS"
+      ],
+      "alt": "L25"
+    }
+  ],
+  "lines": {
+    "47": {
+      "route": "47",
+      "directions": [
+        {
+          "en": "Poolbeg St",
+          "ga": "Sráid an Phoill Bhig",
+          "stops": [
+            "4460"
+          ],
+          "match": [
+            "Poolbeg"
+          ],
+          "transit_stop": ""
+        },
+        {
+          "en": "Belarmine",
+          "ga": "Beallairmin",
+          "stops": [
+            "444"
+          ],
+          "match": [
+            "Belarmine"
+          ],
+          "transit_stop": ""
+        }
+      ],
+      "default": 0
+    },
+    "11": {
+      "route": "11",
+      "directions": [
+        {
+          "en": "Phoenix Park",
+          "ga": "Páirc an Fhionnuisce",
+          "stops": [
+            "4460"
+          ],
+          "match": [
+            "Phoenix",
+            "Parnell"
+          ],
+          "transit_stop": ""
+        },
+        {
+          "en": "Sandyford",
+          "ga": "Áth an Ghainimh",
+          "stops": [
+            "444"
+          ],
+          "match": [
+            "Sandyford"
+          ],
+          "transit_stop": ""
+        }
+      ]
+    },
+    "116": {
+      "route": "116",
+      "active_within_minutes": 60,
+      "directions": [
+        {
+          "en": "Parnell Sq",
+          "ga": "Cearnóg Parnell",
+          "stops": [
+            "4460"
+          ],
+          "match": [
+            "Parnell"
+          ],
+          "transit_stop": ""
+        },
+        {
+          "en": "Whitechurch",
+          "ga": "An Teampall Geal",
+          "stops": [
+            "444"
+          ],
+          "match": [
+            "Whitechurch"
+          ],
+          "transit_stop": ""
+        }
+      ]
+    },
+    "L25": {
+      "route": "L25",
+      "directions": [
+        {
+          "en": "Dundrum",
+          "ga": "Dún Droma",
+          "stops": [
+            "444"
+          ],
+          "match": [
+            "Dundrum"
+          ],
+          "transit_stop": ""
+        },
+        {
+          "en": "Dún Laoghaire",
+          "ga": "Dún Laoghaire",
+          "stops": [
+            "4460"
+          ],
+          "match": [
+            "Laoghaire"
+          ],
+          "transit_stop": ""
+        }
+      ]
+    },
+    "LUAS": {
+      "type": "luas",
+      "label": {
+        "en": "LUAS",
+        "ga": "LUAS"
+      },
+      "transit_route": "Green",
+      "minutes_per_stop": 2,
+      "directions": [
+        {
+          "en": "Parnell / Broombridge",
+          "ga": "Parnell / Droichead Broome",
+          "luas_stop": "Stillorgan",
+          "luas_dir": "Inbound",
+          "transit_stop": "",
+          "match": [
+            "Broombridge",
+            "Parnell"
+          ]
+        },
+        {
+          "en": "Brides Glen / Sandyford",
+          "ga": "Gleann Bhríde / Áth an Ghainimh",
+          "luas_stop": "Stillorgan",
+          "luas_dir": "Outbound",
+          "transit_stop": "",
+          "match": [
+            "Bride",
+            "Sandyford"
+          ]
+        }
+      ],
+      "names_ga": {
+        "Broombridge": "Droichead Broome",
+        "Parnell": "Parnell",
+        "Brides Glen": "Gleann Bhríde",
+        "Sandyford": "Áth an Ghainimh",
+        "St. Stephen's Green": "Faiche Stiabhna",
+        "Stillorgan": "Stigh Lorgan",
+        "Dundrum": "Dún Droma"
+      }
+    }
+  },
+  "transit": {
+    "monthly_limit": 1500,
+    "per_minute": 5,
+    "hours": [
+      "07:30-09:30",
+      "16:30-18:30"
+    ],
+    "weekdays_only": true,
+    "min_interval_seconds": 0,
+    "max_age_seconds": 90,
+    "go_field": "",
+    "boost_minutes": 10
+  },
+  "text": {
+    "due": {
+      "en": "Due",
+      "ga": "Ann"
+    },
+    "min": {
+      "en": "min",
+      "ga": "nóim"
+    },
+    "stop": {
+      "en": "stop",
+      "ga": "stad"
+    },
+    "stops": {
+      "en": "stops",
+      "ga": "stad"
+    },
+    "none": {
+      "en": "No service",
+      "ga": "Gan seirbhís"
+    }
+  },
+  "touch": {
+    "swap_xy": false,
+    "flip_x": false,
+    "flip_y": false
+  }
+}

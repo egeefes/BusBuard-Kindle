@@ -1,0 +1,3 @@
+gtfs-realtime-bindings
+pillow
+backports.zoneinfo; python_version < "3.9"

@@ -1,0 +1,15 @@
+[Unit]
+Description=Dublin bus board for Kindle
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=busboard
+WorkingDirectory=/opt/busboard
+EnvironmentFile=/opt/busboard/.env
+ExecStart=/opt/busboard/venv/bin/python busboard.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
