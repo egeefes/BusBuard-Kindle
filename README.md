@@ -1,8 +1,7 @@
 # Bus board: Kindle e-ink departure board for Stillorgan
 
-A jailbroken **Kindle 8** on the wall shows live departures for stop 4460/444 and the
-Stillorgan Luas, drawn by a small Python server (Oracle Ubuntu VM,
-`http://busboard.egeefes.com:8080`).
+A jailbroken **Kindle 8** on the wall shows live departures for your bus stop and the
+Luas, drawn by a small Python server (Oracle Ubuntu VM, `http://busboard.egeefes.com:8080`).
 
 ```
 ┌──────────────────┬───────────────┬──────────────┐
