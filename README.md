@@ -67,35 +67,13 @@ your destination stop, e.g. "08:57 arrives 16 min" with the stop name, for 5 s. 
 the bus's live delay ("?" = timetable). Set the stops in `etas` in `config.json`
 (`line`, `direction`, `stop`, optional `name`); `build_static.py` prints an `ETA` line for each.
 
-### Night sleep (02:00-06:00)
+### Sleep (02:00-06:00)
 From 02:00 to 06:00 the server makes no API calls and shows a sleep page with just
 your logo, centred (`logo.png` next to `busboard.py`, or set `"sleep_logo"` to another image). The Kindle draws it
 once, turns Wi-Fi off, and turns it back on at 06:00, which saves a lot of battery. Tap the
 screen to wake it for 10 minutes; after that it goes back to sleep.
 Change it in `config.json`: `"sleep": {"from": "02:00", "to": "06:00"}` (crossing midnight is
 fine, e.g. 23:30-06:00), `"wake_minutes": 10`, or `"sleep": false` to turn it off.
-
-### Weekly timetable update
-TFI changes timetables every few weeks, and an old `static.json` makes times fall back to
-"?" or go missing. The server rebuilds it by itself once it is 7 days old
-(`timetable_refresh_days`), at night during the sleep window: it runs `build_static.py`,
-checks the result, keeps the old file as `static.json.prev`, and swaps the new one in with
-no restart. If the download or build fails it keeps the old timetable and tries again
-3 hours later. `board.json` shows the timetable age and the last error; if it ever gets
-older than 14 days the footer shows "! old timetable".
-The service user must be able to write in the busboard folder
-(`sudo chown -R busboard /opt/busboard`).
-
-### Font
-The board uses **Lexend** (in `fonts/`, SIL Open Font License, see `fonts/OFL.txt`).
-To change it, put .ttf/.otf files in `fonts/` and set `"font_regular"` and `"font_bold"` in
-`config.json` to their file names (or full paths). If the files are missing it falls back to DejaVu Sans.
-
-### Footer logo
-When the board is on live TFI data the footer shows `tfi_logo.png` (put your own copy of the
-logo next to `busboard.py`; any size, black on white or transparent works best). Without
-that file it just says "TFI". Stale data or a warning shows as text, with no logo.
-Wherever the footer would say "Transit" it shows `transit_logo.png` instead (mono).
 
 ### Battery
 The Kindle reports its battery level with every check-in (read once a minute). The footer
@@ -105,7 +83,7 @@ Open `http://busboard.egeefes.com:8080/battery` for the current level, a 7-day c
 estimate of hours left; `/battery.csv` has the full history (logged every 5 min and on every
 change, in `battery.csv` next to `busboard.py`). `board.json` includes it too.
 
-### Animations (Kindle needs FBInk)
+### Animations
 | When | Animation |
 |---|---|
 | Swipe | the row slides left/right into the other direction |
@@ -114,15 +92,10 @@ change, in `battery.csv` next to `busboard.py`). `board.json` includes it too.
 | While the bus is under 3 min away (incl. Due) | the minutes box inverts for 1.5 s, back to normal for 5 s, repeats |
 | While the bus is fewer than 3 stops away | the stops box does the same; if both apply they invert together |
 
-The Luas row never inverts. A gesture made while an animation is playing runs right after it (only the latest one is kept, so they never pile up). A touch keeps the board's current language (Irish/English) until that interaction is done.
-
 Slides use FBInk's fast black-and-white `DU` mode and finish with a non-flashing `GL16` redraw (no black blink).
 Inverting and going back to normal both flash just that box (`GC16`) so no shadow is left. Tune with `anim_frames` (2), `invert_seconds` (1.5), `normal_seconds` (5) and `transfer_hold_seconds` (5) in `config.json`,
 and `FRAME_US` (pause between frames) in `kindle/busboard.sh`. The browser preview plays
 the same animations.
-
-After **5 minutes** without a touch it goes back to the default table:
-**47 Poolbeg St · 11 Phoenix Park · 116/Luas (Parnell / Broombridge)**. L25 opens on Dundrum.
 
 ## Data sources and refresh rates
 
@@ -218,25 +191,6 @@ sudo mkdir -p /etc/systemd/journald.conf.d
 printf '[Journal]\nSystemMaxUse=200M\n' | sudo tee /etc/systemd/journald.conf.d/size.conf
 sudo systemctl restart systemd-journald
 ```
-
-### Firewall (Oracle Cloud)
-1. Oracle console: VCN → subnet → Security List → ingress rule, TCP port 8080
-   (ideally source = your home IP `/32`).
-2. On the server, Oracle's Ubuntu images use iptables (ufw doesn't apply):
-   ```bash
-   sudo iptables -I INPUT -p tcp --dport 8080 -j ACCEPT
-   sudo apt install -y iptables-persistent && sudo netfilter-persistent save
-   ```
-3. DNS: Cloudflare A record `busboard` → server IP, **DNS only (grey cloud)**.
-   Use `http://busboard.egeefes.com:8080/` with `http://` and the port.
-
-### Updating the server later
-```bash
-cd /opt/busboard && sudo -u busboard git pull && sudo systemctl restart busboard
-```
-Your live `config.json` has the Transit stop IDs `transit-setup` filled in. If `git pull`
-complains about it, keep yours: `sudo -u busboard git stash && sudo -u busboard git pull && sudo -u busboard git stash pop`.
-`.env`, `static.json`, `battery.csv` and the other generated files are ignored by git.
 
 ---
 
@@ -350,11 +304,6 @@ complains about it, keep yours: `sudo -u busboard git stash && sudo -u busboard 
 * Timetable refreshes itself weekly at night; if it fails the old `static.json` is kept.
 * Disk use stays flat: one timetable backup, the 160 MB download is deleted after each
   rebuild, `battery.csv` is capped at 2 MB, and the journal at 200 MB (see setup).
-* **Oracle Always Free:** Oracle may stop "idle" free VMs (CPU under 20% at the 95th
-  percentile for 7 days, plus low network use), and this server is that light. To avoid it,
-  upgrade the account to Pay As You Go (Always Free resources stay free; set a budget alert),
-  or run other work on the VM. Use a **reserved public IP** so the address survives a
-  stop/start, and keep the Cloudflare record pointing at it.
 
 **Kindle**
 * Autostart restarts the board script if it exits; touchd is restarted if it dies.
