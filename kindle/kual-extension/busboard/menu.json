@@ -1,0 +1,14 @@
+{
+  "items": [
+    {
+      "name": "Bus board",
+      "priority": 0,
+      "items": [
+        {"name": "Start bus board", "priority": 1, "action": "/bin/sh", "params": "/mnt/us/busboard/start.sh", "exitmenu": true},
+        {"name": "Stop bus board", "priority": 2, "action": "/bin/sh", "params": "/mnt/us/busboard/stop.sh"},
+        {"name": "Turn autostart ON (start after every reboot)", "priority": 3, "action": "/bin/sh", "params": "/mnt/us/busboard/install-autostart.sh", "status": true},
+        {"name": "Turn autostart OFF", "priority": 4, "action": "/bin/sh", "params": "/mnt/us/busboard/uninstall-autostart.sh", "status": true}
+      ]
+    }
+  ]
+}

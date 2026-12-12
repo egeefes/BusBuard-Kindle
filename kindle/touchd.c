@@ -5,7 +5,8 @@
  *     tap X Y
  *     dtap X Y
  *     swipe X0 Y0 X1 Y1
- *     lpress X Y        (held ~0.7 s without moving)
+ *     lpress X Y        (held ~3 s without moving)
+ * Each line ends with the time (Unix seconds) the gesture happened.
  * Build: arm-linux-gnueabi-gcc -static -O2 -o touchd touchd.c
  */
 #include <fcntl.h>
@@ -16,6 +17,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define BITS_LONG (sizeof(long) * 8)
@@ -62,11 +64,11 @@ int main(int argc, char **argv) {
     for (;;) {
         int r = poll(&pfd, 1, (pending || (was_down && !lp_sent)) ? 50 : -1);
         if (pending && now_ms() - pend_t > 400) {
-            printf("tap %.3f %.3f\n", px, py);
+            printf("tap %.3f %.3f %ld\n", px, py, (long)time(NULL));
             pending = 0;
         }
-        if (was_down && !lp_sent && now_ms() - st > 700 && hypot(cx - sx, cy - sy) < 0.04) {
-            printf("lpress %.3f %.3f\n", sx, sy);
+        if (was_down && !lp_sent && now_ms() - st > 3000 && hypot(cx - sx, cy - sy) < 0.04) {
+            printf("lpress %.3f %.3f %ld\n", sx, sy, (long)time(NULL));
             lp_sent = 1;
             pending = 0;
         }
@@ -88,11 +90,11 @@ int main(int argc, char **argv) {
                 double d = hypot(nx - sx, ny - sy);
                 long dur = now_ms() - st;
                 if (d > 0.12 && dur < 1500) {
-                    printf("swipe %.3f %.3f %.3f %.3f\n", sx, sy, nx, ny);
+                    printf("swipe %.3f %.3f %.3f %.3f %ld\n", sx, sy, nx, ny, (long)time(NULL));
                     pending = 0;
                 } else if (d < 0.05 && dur < 600) {
                     if (pending && now_ms() - pend_t < 400 && hypot(sx - px, sy - py) < 0.08) {
-                        printf("dtap %.3f %.3f\n", sx, sy);
+                        printf("dtap %.3f %.3f %ld\n", sx, sy, (long)time(NULL));
                         pending = 0;
                     } else {
                         pending = 1; pend_t = now_ms(); px = sx; py = sy;

@@ -8,7 +8,7 @@
   "poll_seconds": 10,
   "reset_after_minutes": 5,
   "nta_min_gap_seconds": 61,
-  "luas_refresh_seconds": 120,
+  "luas_refresh_seconds": 61,
   "nta_backoff_seconds": 85,
   "lookahead_minutes": 99,
   "rows": [
@@ -109,6 +109,12 @@
           ],
           "transit_stop": ""
         }
+      ],
+      "hide_directions": [
+        1
+      ],
+      "active_hours": [
+        "05:00-12:00"
       ]
     },
     "L25": {
@@ -217,6 +223,14 @@
     "nodata": {
       "en": "No data",
       "ga": "Gan sonraí"
+    },
+    "wait": {
+      "en": "wait",
+      "ga": "fan"
+    },
+    "eta": {
+      "en": "arrives",
+      "ga": "sroicheann"
     }
   },
   "touch": {
@@ -224,8 +238,72 @@
     "flip_x": false,
     "flip_y": false
   },
-  "anim_frames": 3,
-  "due_pulse_frame_ms": 380,
+  "anim_frames": 2,
+  "due_pulse_frame_ms": 700,
   "pulse_under_stops": 3,
-  "pulse_pause_ms": 2000
+  "pulse_pause_ms": 2000,
+  "transfers": [
+    {
+      "line": "11",
+      "direction": 0,
+      "to_route": "S4",
+      "to_match": [
+        "UCD"
+      ],
+      "at_name": "Clonskeagh",
+      "from_stop": "",
+      "to_stop": "",
+      "label": "S4"
+    },
+    {
+      "line": "47",
+      "direction": 1,
+      "to_luas": true,
+      "near": [
+        53.2794,
+        -6.21
+      ],
+      "from_stop": "",
+      "label": "LUAS",
+      "walk_minutes": 0
+    },
+    {
+      "line": "11",
+      "direction": 1,
+      "to_luas": true,
+      "near": [
+        53.2794,
+        -6.21
+      ],
+      "from_stop": "",
+      "label": "LUAS",
+      "walk_minutes": 0
+    }
+  ],
+  "transfer_max_wait_minutes": 10,
+  "transfer_hold_seconds": 5,
+  "transfer_fade_ms": 250,
+  "etas": [
+    {
+      "line": "47",
+      "direction": 0,
+      "stop": "768"
+    },
+    {
+      "line": "11",
+      "direction": 0,
+      "stop": "878"
+    }
+  ],
+  "pulse_levels": [
+    0.5,
+    0.0
+  ],
+  "slide_final_wave": "GC16",
+  "sleep": {
+    "from": "02:00",
+    "to": "06:00"
+  },
+  "wake_minutes": 10,
+  "timetable_refresh_days": 7
 }

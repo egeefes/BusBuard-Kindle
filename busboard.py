@@ -31,6 +31,8 @@ import json
 import logging
 import math
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -47,7 +49,7 @@ except ImportError:  # Python 3.8
     from backports.zoneinfo import ZoneInfo
 
 from google.transit import gtfs_realtime_pb2 as rt
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TZ = ZoneInfo("Europe/Dublin")
@@ -87,6 +89,8 @@ class Static:
         self.trips = d["trips"]
         self.calendar = d["calendar"]
         self.exceptions = d["exceptions"]
+        transfers_raw = d.get("transfers", [])
+        self.transfers = {}
         by_stop = {}
         for tid, t in self.trips.items():
             for i, (sid, _seq, _secs) in enumerate(t["st"]):
@@ -108,6 +112,11 @@ class Static:
                     else:
                         calls = filtered
                 self.calls[(key, di)] = calls
+        for t in transfers_raw:
+            to_calls = [] if t.get("to_luas") else [
+                (tid, i) for tid, i in by_stop.get(t["to_stop"], [])
+                if self.trips[tid]["r"].upper() == t["to_route"].upper()]
+            self.transfers[(t["line"], t["direction"])] = dict(t, to_calls=to_calls)
 
     def runs_on(self, service_id, day):
         ds = day.strftime("%Y%m%d")
@@ -147,6 +156,7 @@ def fetch_tfi_one(kind, api_key):
     if kind == "tu":
         FEEDS["updates"] = {e.trip_update.trip.trip_id: e.trip_update for e in f.entity if e.HasField("trip_update")}
         FEEDS["ok_at"] = now_local()
+        FEEDS["tu_at"] = FEEDS["ok_at"]
         NTA["have_tu"] = True
     else:
         vehicles = {}
@@ -155,21 +165,31 @@ def fetch_tfi_one(kind, api_key):
                 v = e.vehicle
                 vehicles[v.trip.trip_id] = (v.position.latitude, v.position.longitude, v.timestamp)
         FEEDS["vehicles"] = vehicles
+        FEEDS["veh_at"] = now_local()
         NTA["have_veh"] = True
 
 
-def nta_tick(api_key):
-    """Call the NTA at most once per `nta_min_gap_seconds`; back off on 429."""
-    if time.time() < NTA["next_at"]:
-        return None
-    kind = NTA["turn"]
-    if not NTA["have_tu"]:
-        kind = "tu"
+def nta_tick(api_keys):
+    """One NTA call per tick, at most once per key per `nta_min_gap_seconds`.
+    Keys are used in turn, so N keys give N calls a minute. Arrivals (tu) and
+    bus positions (veh) take turns. A 429 only pauses the key that got it."""
+    if isinstance(api_keys, str):
+        api_keys = [api_keys]
     gap = max(60, CFG.get("nta_min_gap_seconds", 61))
+    slots = NTA.setdefault("key_next", [0.0] * len(api_keys))
+    if len(slots) != len(api_keys):
+        slots[:] = [0.0] * len(api_keys)
+    ready = [i for i, t in enumerate(slots) if time.time() >= t]
+    # also keep calls evenly spaced across keys
+    if not ready or time.time() < NTA["next_at"]:
+        return None
+    i = min(ready, key=lambda k: slots[k])
+    kind = NTA["turn"] if NTA["have_tu"] else "tu"
     try:
-        fetch_tfi_one(kind, api_key)
+        fetch_tfi_one(kind, api_keys[i])
         NTA["turn"] = "veh" if kind == "tu" else "tu"
-        NTA["next_at"] = time.time() + gap
+        slots[i] = time.time() + gap
+        NTA["next_at"] = time.time() + gap / len(api_keys)
         return None
     except urllib.error.HTTPError as e:
         wait = gap
@@ -179,12 +199,14 @@ def nta_tick(api_key):
             except ValueError:
                 pass
             wait = max(wait, CFG.get("nta_backoff_seconds", 85))
-        NTA["next_at"] = time.time() + wait
-        log.warning("NTA %s fetch failed: HTTP %s - next try in %ds", kind, e.code, wait)
+        slots[i] = time.time() + wait
+        NTA["next_at"] = time.time() + gap / len(api_keys)
+        log.warning("NTA %s fetch with key %d failed: HTTP %s - that key waits %ds", kind, i + 1, e.code, wait)
         return f"TFI {e.code}"
     except Exception as e:
-        NTA["next_at"] = time.time() + gap
-        log.warning("NTA %s fetch failed: %s", kind, e)
+        slots[i] = time.time() + gap
+        NTA["next_at"] = time.time() + gap / len(api_keys)
+        log.warning("NTA %s fetch with key %d failed: %s", kind, i + 1, e)
         return f"TFI {type(e).__name__}"
 
 
@@ -254,7 +276,7 @@ def tfi_departures(key, di, now):
     updates, vehicles = FEEDS["updates"], FEEDS["vehicles"]
     now_ts = now.timestamp()
     CANCELED = rt.TripDescriptor.CANCELED
-    for day in (now.date() - timedelta(days=1), now.date()):
+    for day in (now.date() - timedelta(days=1), now.date(), now.date() + timedelta(days=1)):
         day_start = service_day_start(day)
         ds = day.strftime("%Y%m%d")
         for tid, ti in STATIC.calls.get((key, di), []):
@@ -279,7 +301,7 @@ def tfi_departures(key, di, now):
             if eta < now - timedelta(seconds=30) or (not live and sched < now):
                 continue
             out.append({"eta": eta, "sched": sched, "live": live and not cancelled, "cancelled": cancelled,
-                        "stops": away, "age": age, "approx": False, "src": "tfi"})
+                        "stops": away, "age": age, "approx": False, "src": "tfi", "tid": tid, "day": ds})
     return out
 
 
@@ -345,18 +367,19 @@ BOOST = {}          # global_stop_id -> epoch until which Transit is used regard
 TCTX = {"key": None, "budget": None, "gap": 240}
 
 
-def transit_due(gid, now):
+def transit_due(gid, now, gap=None):
     """Fetch this stop from Transit now? Same spacing and monthly cap either way;
     a long-press boost only lifts the time-of-day window."""
     if not TCTX["key"]:
         return False
     last = TRANSIT_CACHE.get(gid, (0,))[0]
     boosted = BOOST.get(gid, 0) > time.time()
-    return time.time() - last >= TCTX["gap"] and TCTX["budget"].allow(now, ignore_hours=boosted)
+    return time.time() - last >= (TCTX["gap"] if gap is None else gap) and \
+        TCTX["budget"].allow(now, ignore_hours=boosted)
 
 
-def transit_try(gid, now):
-    if not transit_due(gid, now):
+def transit_try(gid, now, gap=None):
+    if not transit_due(gid, now, gap):
         return None
     try:
         TCTX["budget"].record()
@@ -416,7 +439,7 @@ def transit_departures(line, d, now):
                 eta = datetime.fromtimestamp(t, TZ)
                 sched = datetime.fromtimestamp(si.get("scheduled_departure_time") or t, TZ)
                 cancelled = bool(si.get("is_cancelled"))
-                if eta < now - timedelta(seconds=30):
+                if eta < now - timedelta(seconds=30) or eta > now + timedelta(minutes=CFG.get("lookahead_minutes", 99)):
                     continue
                 go_field = CFG["transit"].get("go_field")
                 out.append({"eta": eta, "sched": sched, "live": bool(si.get("is_real_time")) and not cancelled,
@@ -482,7 +505,7 @@ def luas_departures(line, d, now):
     if not stop or stop not in LUAS_CACHE:
         return None                                    # no data (not "no service")
     fetched, created, dirs = LUAS_CACHE[stop]
-    if time.time() - fetched > CFG.get("luas_refresh_seconds", 120) + 120:
+    if time.time() - fetched > CFG.get("luas_refresh_seconds", 61) + 120:
         return None
     mps = line.get("minutes_per_stop", 2)
     age = max(0, int((now - created).total_seconds()))
@@ -501,9 +524,18 @@ NODATA = set()     # (line, direction) whose live source is currently unavailabl
 UI = {"dir": {}, "alt": {}, "last_touch": 0.0}  # line -> direction ; row -> L25 override
 
 
+def shown_dirs(key):
+    """Directions of a line that can be shown ("hide_directions": [1] hides the 2nd one)."""
+    line = CFG["lines"][key]
+    hide = set(line.get("hide_directions", []))
+    return [i for i in range(len(line["directions"])) if i not in hide] or [0]
+
+
 def cur_dir(key):
     line = CFG["lines"][key]
-    return UI["dir"].get(key, line.get("default", 0)) % len(line["directions"])
+    di = UI["dir"].get(key, line.get("default", 0)) % len(line["directions"])
+    ok = shown_dirs(key)
+    return di if di in ok else ok[0]
 
 
 def maybe_reset():
@@ -543,21 +575,161 @@ def departures(key, di, now):
                 if best:
                     used.add(best[1])
                     x["stops"], x["age"] = tfi[best[1]]["stops"], tfi[best[1]]["age"]
-            deps = tr
+                    x["tid"], x["day"] = tfi[best[1]].get("tid"), tfi[best[1]].get("day")
+            # Transit often lists only the next bus or two: add TFI's later ones
+            last = max((x["sched"] for x in tr), default=None)
+            extra = [y for j, y in enumerate(tfi) if j not in used and (last is None or y["sched"] > last + timedelta(seconds=150))]
+            deps = tr + extra
         else:
             deps = tfi
     deps.sort(key=lambda x: x["eta"])
     return deps
 
 
+def transfer_result(key, di, now):
+    """Can I catch the connecting bus? Returns None if no transfer is set up for this
+    row, else {"ok", "wait", "live", "why"}."""
+    t = STATIC.transfers.get((key, di))
+    if not t:
+        return None
+    max_wait = CFG.get("transfer_max_wait_minutes", 10) * 60
+    first = next((x for x in departures(key, di, now) if not x["cancelled"] and x.get("tid")), None) \
+        or next((x for x in sorted(tfi_departures(key, di, now), key=lambda x: x["eta"])
+                 if not x["cancelled"]), None)
+    if not first:
+        return {"ok": False, "why": "no bus"}
+    trip = STATIC.trips[first["tid"]]
+    sl = trip["st"]
+    try:
+        ti = next(i for i, x in enumerate(sl) if x[0] == t["from_stop"])
+    except StopIteration:
+        return {"ok": False, "why": "bus doesn't stop there"}
+    day = datetime.strptime(first["day"], "%Y%m%d").date()
+    dstart = service_day_start(day)
+    sched_a = dstart + timedelta(seconds=sl[ti][2])
+    tu = FEEDS["updates"].get(first["tid"])
+    arr_a = realtime_eta(tu, trip, ti, sched_a, dstart)[0] if tu is not None else sched_a
+    if first.get("src") == "transit" and first["live"]:   # Transit's delay at my stop
+        arr_a = sched_a + (first["eta"] - first["sched"])
+    if t.get("to_luas"):
+        return luas_connection(t, arr_a, key, max_wait)
+    best = None
+    CANCELED = rt.TripDescriptor.CANCELED
+    for d in (now.date() - timedelta(days=1), now.date()):
+        ds_ = service_day_start(d)
+        for tid, bi in t["to_calls"]:
+            tr = STATIC.trips[tid]
+            if not STATIC.runs_on(tr["s"], d):
+                continue
+            sched_b = ds_ + timedelta(seconds=tr["st"][bi][2])
+            if not (arr_a - timedelta(minutes=45) <= sched_b <= arr_a + timedelta(seconds=max_wait) + timedelta(minutes=45)):
+                continue
+            u = FEEDS["updates"].get(tid)
+            if u is not None and u.trip.start_date and u.trip.start_date != d.strftime("%Y%m%d"):
+                u = None
+            if u is not None and u.trip.schedule_relationship == CANCELED:
+                continue
+            eta_b, skipped = realtime_eta(u, tr, bi, sched_b, ds_) if u is not None else (sched_b, False)
+            if skipped:
+                continue
+            wait = (eta_b - arr_a).total_seconds()
+            if 0 <= wait <= max_wait and (best is None or wait < best[0]):
+                best = (wait, u is not None)
+    label = t.get("label") or t["to_route"]
+    if best is None:
+        return {"ok": False, "why": "no connection within %d min" % (max_wait // 60),
+                "arrive": arr_a.strftime("%H:%M"), "label": label, "arr_dt": arr_a}
+    return {"ok": True, "wait": int(best[0] // 60), "live": best[1], "arrive": arr_a.strftime("%H:%M"),
+            "label": label, "arr_dt": arr_a}
+
+
+def eta_result(key, di, now):
+    """When will the next bus on this row reach the configured stop?"""
+    e = next((e for e in CFG.get("etas", []) if e["line"] == key and e.get("direction", 0) == di), None)
+    if e is None:
+        return None
+    ids = set(STATIC.code_to_ids.get(str(e["stop"]), []))
+    mine = {sid for c in CFG["lines"][key]["directions"][di].get("stops", [])
+            for sid in STATIC.code_to_ids.get(str(c), [])}
+    deps = [x for x in departures(key, di, now) if not x["cancelled"] and x.get("tid")] or \
+        [x for x in sorted(tfi_departures(key, di, now), key=lambda x: x["eta"]) if not x["cancelled"]]
+    for x in deps:
+        trip = STATIC.trips[x["tid"]]
+        sl = trip["st"]
+        here = next((i for i, s_ in enumerate(sl) if s_[0] in mine), None)
+        ti = next((i for i, s_ in enumerate(sl) if s_[0] in ids and (here is None or i > here)), None)
+        if ti is None:
+            return {"ok": False, "why": "bus doesn't stop at %s" % e["stop"]}
+        dstart = service_day_start(datetime.strptime(x["day"], "%Y%m%d").date())
+        sched = dstart + timedelta(seconds=sl[ti][2])
+        tu = FEEDS["updates"].get(x["tid"])
+        eta, skipped = realtime_eta(tu, trip, ti, sched, dstart) if tu is not None else (sched, False)
+        if skipped:
+            return {"ok": False, "why": "stop skipped"}
+        live = tu is not None
+        if x.get("src") == "transit" and x["live"]:      # carry Transit's delay at my stop forward
+            eta = sched + (x["eta"] - x["sched"])
+            live = True
+        name = STATIC.stops.get(sl[ti][0], [0, 0, str(e["stop"])])[2]
+        return {"ok": True, "eta": eta, "live": live, "src": x.get("src", "tfi"), "name": e.get("name") or name,
+                "mins": max(0, int((eta - now).total_seconds() // 60))}
+    return {"ok": False, "why": "no bus"}
+
+
+def luas_connection(t, arr_a, via, max_wait):
+    """Bus arrives at the Luas stop at arr_a: first tram 0..max_wait later (Luas row's direction)."""
+    lk = next((k for k, l in CFG["lines"].items() if l.get("type") == "luas"), None)
+    if lk is None:
+        return {"ok": False, "why": "no Luas line configured"}
+    ld = CFG["lines"][lk]["directions"][cur_dir(lk)]
+    stop = ld.get("luas_stop")
+    if stop and time.time() - LUAS_CACHE.get(stop, (0,))[0] > 60:
+        try:
+            luas_fetch(stop)
+        except Exception as e:
+            log.warning("Luas fetch for transfer failed: %s", e)
+    trams = luas_departures(CFG["lines"][lk], ld, now_local()) or []
+    walk = timedelta(minutes=t.get("walk_minutes", 0))
+    waits = [(x["eta"] - (arr_a + walk)).total_seconds() for x in trams]
+    ok = [w for w in waits if 0 <= w <= max_wait]
+    res = {"label": t.get("label") or via, "arrive": arr_a.strftime("%H:%M"), "arr_dt": arr_a, "live": True}
+    if not ok:
+        return dict(res, ok=False, why="no tram within %d min" % (max_wait // 60))
+    return dict(res, ok=True, wait=int(min(ok) // 60))
+
+
+def luas_transfer_best(now):
+    """Double-tap on the Luas row: whichever 47/11-type bus with a Luas transfer arrives first."""
+    best, any_luas = None, False
+    for (key, di), t in STATIC.transfers.items():
+        if not t.get("to_luas"):
+            continue
+        any_luas = True
+        r = transfer_result(key, di, now)
+        if r and r.get("arr_dt") and (best is None or r["arr_dt"] < best["arr_dt"]):
+            best = dict(r, label=key)
+    if best is None and any_luas:
+        return {"ok": False, "why": "no bus to the Luas"}      # -> X pulse
+    return best
+
+
 def line_active(key, now):
     line = CFG["lines"][key]
+    hours = line.get("active_hours")                 # e.g. ["05:00-12:00"]: only in the morning
+    if hours:
+        t = now.hour * 60 + now.minute
+        inside = False
+        for h in hours:
+            a, z = (_hm(x) for x in h.split("-"))
+            inside |= (a <= t < z) if a < z else (t >= a or t < z)
+        if not inside:
+            return False
     win = line.get("active_within_minutes")
     if not win:
         return True
     limit = now + timedelta(minutes=win)
     return any(not x["cancelled"] and x["eta"] <= limit
-               for di in range(len(line["directions"])) for x in departures(key, di, now))
+               for di in shown_dirs(key) for x in departures(key, di, now))
 
 
 def row_line(i, now):
@@ -585,13 +757,142 @@ def board_data(now):
 # ==========================================================================
 # Rendering
 # ==========================================================================
+_FONTS = {}
+
+
+def font_light(size):
+    """Light weight (fonts/Lexend-Light.ttf, or config "font_light"); regular if missing."""
+    k = ("light", size)
+    if k not in _FONTS:
+        name = (CFG or {}).get("font_light", "Lexend-Light.ttf")
+        p = name if os.path.isabs(name) else os.path.join(HERE, "fonts", name)
+        _FONTS[k] = ImageFont.truetype(p, size) if os.path.exists(p) else font(size)
+    return _FONTS[k]
+
+# ---------------------------------------------------------------------------
+# Kindle battery (reported by the Kindle with every check-in: &bat=NN&chg=0/1)
+# ---------------------------------------------------------------------------
+BATTERY = {"pct": None, "chg": False, "t": 0, "logged": 0, "logged_pct": None}
+BATTERY_LOG = os.path.join(HERE, "battery.csv")
+
+
+def record_battery(q):
+    try:
+        pct = max(0, min(100, int(float(q["bat"][0]))))
+    except (KeyError, ValueError, IndexError):
+        return
+    chg = q.get("chg", ["0"])[0] in ("1", "true", "yes")
+    BATTERY.update(pct=pct, chg=chg, t=time.time())
+    # log every 5 min, or straight away when the level or charging state changes
+    if time.time() - BATTERY["logged"] >= 300 or BATTERY["logged_pct"] != (pct, chg):
+        BATTERY.update(logged=time.time(), logged_pct=(pct, chg))
+        try:
+            new = not os.path.exists(BATTERY_LOG)
+            with open(BATTERY_LOG, "a") as f:
+                if new:
+                    f.write("time,percent,charging\n")
+                f.write(f"{datetime.now(TZ).strftime('%Y-%m-%d %H:%M')},{pct},{int(chg)}\n")
+            if os.path.getsize(BATTERY_LOG) > 2_000_000:          # keep ~6 months at most
+                with open(BATTERY_LOG) as f:
+                    lines = f.readlines()
+                with open(BATTERY_LOG, "w") as f:
+                    f.writelines(lines[:1] + lines[len(lines) // 2:])
+        except OSError:
+            log.exception("battery log")
+
+
+def battery_fresh():
+    return BATTERY["pct"] is not None and time.time() - BATTERY["t"] < 900
+
+
+def battery_page():
+    """Simple page: current level + a chart of the last 7 days."""
+    pts = []
+    try:
+        with open(BATTERY_LOG) as f:
+            next(f, None)
+            for line in f:
+                t, pc, ch = line.strip().split(",")
+                pts.append((datetime.strptime(t, "%Y-%m-%d %H:%M").replace(tzinfo=TZ), int(pc), ch == "1"))
+    except (OSError, ValueError):
+        pass
+    now = datetime.now(TZ)
+    start = now - timedelta(days=7)
+    pts = [p for p in pts if p[0] >= start]
+    W, H = 900, 300
+    X = lambda t: 40 + (t - start).total_seconds() / (7 * 86400) * (W - 50)
+    Y = lambda v: 10 + (100 - v) / 100 * (H - 40)
+    poly = " ".join(f"{X(t):.1f},{Y(v):.1f}" for t, v, _ in pts)
+    chg = "".join(f'<rect x="{X(t):.1f}" y="10" width="4" height="{H - 40}" fill="#cde8cd"/>' for t, v, c in pts if c)
+    grid = "".join(f'<line x1="40" x2="{W - 10}" y1="{Y(v)}" y2="{Y(v)}" stroke="#ddd"/>'
+                   f'<text x="4" y="{Y(v) + 4}" font-size="12">{v}%</text>' for v in (0, 25, 50, 75, 100))
+    days = "".join(f'<text x="{X(start + timedelta(days=d)):.0f}" y="{H - 8}" font-size="12">'
+                   f'{(start + timedelta(days=d)).strftime("%a")}</text>' for d in range(1, 8))
+    rate = ""
+    drain = [p for p in pts if p[0] >= now - timedelta(hours=24)]
+    if len(drain) > 1 and not any(c for _, _, c in drain) and drain[0][1] > drain[-1][1]:
+        hrs = (drain[-1][0] - drain[0][0]).total_seconds() / 3600
+        per_h = (drain[0][1] - drain[-1][1]) / hrs if hrs else 0
+        if per_h > 0:
+            rate = f"<p>Using about {per_h:.1f}% per hour - roughly {drain[-1][1] / per_h:.0f} h left.</p>"
+    if battery_fresh():
+        cur = f"{100 if BATTERY['pct'] >= 99 else BATTERY['pct']}%" + (" (charging)" if BATTERY["chg"] else "")
+        seen = datetime.fromtimestamp(BATTERY["t"], TZ).strftime("%H:%M")
+    else:
+        cur, seen = "unknown", (datetime.fromtimestamp(BATTERY["t"], TZ).strftime("%d %b %H:%M") if BATTERY["t"] else "never")
+    return f"""<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Kindle battery</title><body style="font-family:sans-serif;max-width:940px;margin:20px auto;padding:0 10px">
+<h2>Kindle battery: {cur}</h2><p>Last report {seen}. Green = charging. <a href="/battery.csv">CSV</a> &middot; <a href="/">board</a></p>{rate}
+<svg viewBox="0 0 {W} {H}" style="width:100%;border:1px solid #ccc">{grid}{chg}{days}
+<polyline points="{poly}" fill="none" stroke="#000" stroke-width="2"/></svg>""".encode()
+
+
+def draw_battery(dr, x_right, cy, s):
+    """Battery icon + percent, right-aligned at x_right. Returns the left edge."""
+    pct, chg = BATTERY["pct"], BATTERY["chg"]
+    pct = 100 if pct >= 99 else pct                    # a full Kindle hovers at 99%: call it 100
+    fnt = font(s(20), True)
+    txt = f"{pct}%"
+    tw = dr.textlength(txt, font=fnt)
+    dr.text((x_right, cy), txt, font=fnt, fill=0, anchor="rm")
+    bw_, bh = s(34), s(17)
+    x1 = x_right - tw - s(8)
+    x0 = x1 - bw_
+    y0, y1 = cy - bh // 2, cy + bh // 2
+    dr.rectangle((x0, y0, x1, y1), outline=0, width=s(2))
+    dr.rectangle((x1, cy - s(4), x1 + s(3), cy + s(4)), fill=0)                 # terminal
+    inner = int((bw_ - s(6)) * pct / 100)
+    if inner > 0:
+        dr.rectangle((x0 + s(3), y0 + s(3), x0 + s(3) + inner, y1 - s(3)), fill=0)
+    if chg:                                                    # lightning bolt left of the battery
+        bx1, h = x0 - s(6), s(24)
+        bx0, top = bx1 - s(14), cy - s(12)
+        pts = [(0.62, 0), (0.0, 0.58), (0.45, 0.58), (0.30, 1.0), (1.0, 0.40), (0.55, 0.40)]
+        dr.polygon([(bx0 + px * (bx1 - bx0), top + py * h) for px, py in pts], fill=0)
+        return bx0
+    return x0
+
+
 def font(size, bold=False):
-    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
-    for d in ("/usr/share/fonts/truetype/dejavu", HERE):
-        p = os.path.join(d, name)
-        if os.path.exists(p):
-            return ImageFont.truetype(p, size)
-    return ImageFont.load_default(size)
+    """Font files come from config "font_regular" / "font_bold" (a file in fonts/ next to
+    this script, or a full path). Default Lexend (shipped in fonts/); DejaVu Sans if missing."""
+    want = (CFG or {}).get("font_bold" if bold else "font_regular",
+                           "Lexend-Bold.ttf" if bold else "Lexend-Regular.ttf")
+    default = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    k = (want, bold, size)
+    if k in _FONTS:
+        return _FONTS[k]
+    f = None
+    for name in ([want] if want else []) + [default]:
+        for d in ("", os.path.join(HERE, "fonts"), HERE, "/usr/share/fonts/truetype/dejavu"):
+            p = os.path.join(d, name) if d else name
+            if os.path.isabs(p) and os.path.exists(p):
+                f = ImageFont.truetype(p, size)
+                break
+        if f:
+            break
+    _FONTS[k] = f or ImageFont.load_default(size)
+    return _FONTS[k]
 
 
 def fit_font(dr, text, max_w, size, bold=True, min_size=20):
@@ -621,7 +922,8 @@ def landscape_size():
     return (h, w) if CFG.get("rotate", 0) in (90, 270) else (w, h)
 
 
-DEFAULT_TEXT = {"nodata": {"en": "No data", "ga": "Gan sonraí"}}
+DEFAULT_TEXT = {"nodata": {"en": "No data", "ga": "Gan sonraí"}, "charge": {"en": "Charge me", "ga": "Luchtaigh mé"}, "wait": {"en": "wait", "ga": "fan"},
+                "eta": {"en": "arrives", "ga": "sroicheann"}}
 
 
 def T(key, lang):
@@ -632,11 +934,49 @@ def fmt_age(a):
     return f"{a}s" if a < 60 else f"{a // 60}m"
 
 
+LANG = {"shown": "en", "hold_until": 0}
+
+
+def cur_lang(now=None):
+    """Irish on odd minutes, English on even - but a touch keeps whatever is on screen,
+    so a transfer/arrival box never comes up in a different language from the board."""
+    if LANG["hold_until"] > time.time():
+        return LANG["shown"]
+    now = now or now_local()
+    return "ga" if now.minute % 2 else "en"
+
+
+_FOOTER_LOGO = {}
+
+
+def footer_logo(h, which="tfi"):
+    """tfi_logo.png / transit_logo.png next to this script (or config "footer_logo" /
+    "footer_transit_logo") scaled to the footer height; None if the file is missing
+    (then the footer uses the word instead)."""
+    if (h, which) not in _FOOTER_LOGO:
+        path = CFG.get("footer_logo", os.path.join(HERE, "tfi_logo.png")) if which == "tfi" else \
+            CFG.get("footer_transit_logo", os.path.join(HERE, "transit_logo.png"))
+        try:
+            im = Image.open(path)
+            if im.mode in ("RGBA", "LA", "P"):
+                im = im.convert("RGBA")
+                bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+                bg.alpha_composite(im)
+                im = bg
+            im = im.convert("L")
+            k = h / im.height
+            _FOOTER_LOGO[(h, which)] = im.resize((max(1, round(im.width * k)), h), Image.LANCZOS)
+        except (OSError, ValueError):
+            _FOOTER_LOGO[(h, which)] = None
+    return _FOOTER_LOGO[(h, which)]
+
+
 def render(rows, now):
     LW, LH = landscape_size()
     s = LH / 600
     S = lambda n: int(round(n * s))
-    lang = "ga" if now.minute % 2 else "en"
+    lang = cur_lang(now)
+    LANG["shown"] = lang
     img = Image.new("L", (LW, LH), 255)
     dr = ImageDraw.Draw(img)
     footer = S(44)
@@ -646,18 +986,24 @@ def render(rows, now):
     GEOM["col2"] = (c2 - S(8), c3 - S(24))
     GEOM["col3"] = (c3 - S(8), LW - S(12))
     GEOM["due"] = [False] * len(rows)
+    GEOM["soon"] = [False] * len(rows)
     GEOM["near"] = [False] * len(rows)
+    GEOM["col2r"] = [GEOM["col2"]] * len(rows)
 
     for i, row in enumerate(rows):
         y = int(i * row_h)
         base = int(y + row_h / 2 + S(30))
-        for cx in (c2 - S(16), c3 - S(16)):  # column dividers
-            dr.line((cx, int(y + S(24)), cx, int(y + row_h - S(24))), fill=150, width=S(2))
         line = CFG["lines"][row["key"]]
         d = line["directions"][row["dir"]]
         deps = row["deps"]
         first = deps[0] if deps else None
         nxt = deps[1] if len(deps) > 1 else None
+        # no stops-away to show -> minutes get the stops column too (easier to read)
+        wide = not (first and first["stops"] is not None and not first["cancelled"])
+        for cx in ((c2 - S(16),) if wide else (c2 - S(16), c3 - S(16))):  # column dividers
+            dr.line((cx, int(y + S(24)), cx, int(y + row_h - S(24))), fill=150, width=S(2))
+        if wide:
+            GEOM["col2r"][i] = (c2 - S(8), LW - S(12))
 
         # --- column 1: route number + direction ---------------------------
         is_luas = line.get("type") == "luas"
@@ -674,6 +1020,10 @@ def render(rows, now):
                 ga = {norm(k): v for k, v in line.get("names_ga", {}).items()}
                 dest = ga.get(norm(dest), dest)
             name = dest
+        if is_luas:                                   # (N) towards Parnell/Broombridge, (S) towards Brides Glen/Sandyford
+            tag = d.get("tag", {"Inbound": "N", "Outbound": "S"}.get(d.get("luas_dir", ""), ""))
+            if tag:
+                name = f"{name} ({tag})"
         name_w = c2 - c1 - S(28)
         fname = fit_font(dr, name, name_w, S(28), bold=False, min_size=S(18))
         dr.text((c1, nbase + S(40)), ellipsize(dr, name, fname, name_w), font=fname, fill=0, anchor="ls")
@@ -684,32 +1034,59 @@ def render(rows, now):
             dr.text((cx, cy + S(1)), "?", font=font(S(28), True), fill=255, anchor="mm")
 
         # --- column 2: minutes ^ next planned (centred) -------------------
-        col2 = (c2, c3 - S(16))
+        col2 = (c2, LW - S(16)) if wide else (c2, c3 - S(16))
         col3 = (c3, LW - S(16))
         mid = lambda col, w: (col[0] + col[1]) / 2 - w / 2
-        fu, fsup = font(S(26)), font(S(34), True)
+        fu, fsup = font(S(32)), font(S(42), True)           # "min" label (was 26), next-bus minutes (was 34)
+        fsu = font(S(26))                                    # "stops" label stays as it was
         if not first:
             msg = T("nodata", lang) if (row["key"], row["dir"]) in NODATA else T("none", lang)
-            f = fit_font(dr, msg, col2[1] - col2[0] - S(20), S(34), False)
-            w = dr.textlength(msg, font=f)
-            dr.text((mid(col2, w), base), msg, font=f, fill=90, anchor="ls")
+            if msg == T("none", lang):                     # "No service" only: light diagonal stripes behind
+                bx0, by0, bx1, by1 = int(col2[0]), int(y + S(18)), int(col2[1]), int(y + row_h - S(18))
+                hatch = Image.new("L", (bx1 - bx0, by1 - by0), 255)
+                hd = ImageDraw.Draw(hatch)
+                step, hh = S(28), by1 - by0                 # gap between stripes (was 18)
+                for x in range(-hh, bx1 - bx0 + hh, step):
+                    hd.line((x, hh, x + hh, 0), fill=204, width=S(5))   # 20% black
+                img.paste(hatch, (bx0, by0))
+            size = S(50)                                   # light weight, centred
+            f = font_light(size)
+            while size > S(20) and dr.textlength(msg, font=f) > col2[1] - col2[0] - S(24):
+                size -= 2
+                f = font_light(size)
+            dr.text(((col2[0] + col2[1]) / 2, y + row_h / 2), msg, font=f, fill=0, anchor="mm",
+                    stroke_width=S(6), stroke_fill=255)    # white edge keeps it clear of the stripes
+            dr.text(((col2[0] + col2[1]) / 2, y + row_h / 2), msg, font=f, fill=0, anchor="mm")
         else:
             mins = max(0, int((first["eta"] - now).total_seconds() // 60))
             due = not first["cancelled"] and (mins == 0 or (first["stops"] == 0 and not first["approx"]))
             GEOM["due"][i] = due
+            GEOM["soon"][i] = not first["cancelled"] and (due or mins < CFG.get("invert_under_minutes", 3))
             GEOM["near"][i] = (not first["cancelled"] and first["stops"] is not None
                                and first["stops"] < CFG.get("pulse_under_stops", 3))
             sup = None
             if nxt:
-                sup = str(max(0, int((nxt["eta"] - now).total_seconds() // 60)))
-            big = T("due", lang) if due else str(mins)
-            unit = "" if due else T("min", lang)
-            fb = fit_font(dr, big, col2[1] - col2[0] - S(90), S(84) if due else S(104))
-            bw = dr.textlength(big, font=fb)
+                nm = max(0, int((nxt["eta"] - now).total_seconds() // 60))
+                sup = nxt["eta"].strftime("%H:%M") if nm >= 100 else str(nm)
+            far = mins >= 100                       # show a clock time, not "300 min"
+            big = T("due", lang) if due else (first["eta"].strftime("%H:%M") if far else str(mins))
+            unit = "" if due or far else T("min", lang)
             fq = font(S(18), True)
+            if wide:                                 # no stops column: everything bigger
+                fu, fsup = font(S(40)), font(S(52), True)
             sup_q = bool(nxt and not nxt["live"] and not nxt["cancelled"])
+            if sup and len(sup) > 3:                 # next bus shown as a clock time: smaller
+                fsup = font(S(38 if wide else 30), True)
             side = max(dr.textlength(unit, font=fu) + (S(30) if first.get("go") and unit else 0) if unit else 0,
                        (dr.textlength(sup, font=fsup) + (S(4) + dr.textlength("?", font=fq) if sup_q else 0)) if sup else 0)
+            room = col2[1] - col2[0] - S(10) - (side + S(6) if side else 0)
+            fb = fit_font(dr, big, min(room, col2[1] - col2[0] - S(90)) if not far else room,
+                          (S(130) if due else (S(84) if far else S(140))) if wide else
+                          (S(100) if due else (S(64) if far else S(104))))
+            bw = dr.textlength(big, font=fb)
+            if wide:                                 # centre the big text's actual height in the row
+                top = dr.textbbox((0, 0), big, font=fb, anchor="ls")[1]
+                base = int(y + row_h / 2 - top / 2)
             x = mid(col2, bw + (S(6) + side if side else 0))
             dr.text((x, base), big, font=fb, fill=0, anchor="ls")
             bb = dr.textbbox((x, base), big, font=fb, anchor="ls")
@@ -741,18 +1118,15 @@ def render(rows, now):
             unit = T("stop" if n == 1 else "stops", lang)
             age = fmt_age(first["age"]) if first["age"] is not None else ""
             fa = font(S(26), True)
-            side = max(dr.textlength(unit, font=fu) + (S(30) if first.get("go") else 0), dr.textlength(age, font=fa))
+            side = max(dr.textlength(unit, font=fsu) + (S(30) if first.get("go") else 0), dr.textlength(age, font=fa))
             x = mid(col3, dr.textlength(txt, font=f) + S(6) + side)
             dr.text((x, base), txt, font=f, fill=0, anchor="ls")
             bb = dr.textbbox((x, base), txt, font=f, anchor="ls")
-            dr.text((bb[2] + S(6), base), unit, font=fu, fill=0, anchor="ls")
+            dr.text((bb[2] + S(6), base), unit, font=fsu, fill=0, anchor="ls")
             if first.get("go"):
-                bolt(dr, bb[2] + S(10) + dr.textlength(unit, font=fu), base, S(26))
+                bolt(dr, bb[2] + S(10) + dr.textlength(unit, font=fsu), base, S(26))
             if age:
                 dr.text((bb[2] + S(6), bb[1]), age, font=fa, fill=0, anchor="lt")
-        else:
-            f = font(S(72), True)
-            dr.text((mid(col3, dr.textlength("–", font=f)), base), "–", font=f, fill=150, anchor="ls")
 
         if i < len(rows) - 1:
             dr.line((S(12), int(y + row_h), LW - S(12), int(y + row_h)), fill=170, width=S(2))
@@ -760,10 +1134,45 @@ def render(rows, now):
     # --- footer -----------------------------------------------------------
     fy = LH - footer
     dr.line((0, fy, LW, fy), fill=0, width=S(2))
-    ff = font(S(22))
-    dr.text((S(16), fy + footer // 2), STATUS.get("text", ""), font=ff, fill=0, anchor="lm")
-    dr.text((LW - S(16), fy + footer // 2), now.strftime("%H:%M"), font=font(S(26), True), fill=0, anchor="rm")
+    fc = font(S(26), True)
+    clock = now.strftime("%H:%M")
+    cy = fy + footer // 2
+    right = LW - S(16)
+    if battery_fresh():                                   # battery in the right corner
+        right = draw_battery(dr, right, cy, S) - S(22)
+    dr.text((right, cy), clock, font=fc, fill=0, anchor="rm")
+    limit = right - dr.textlength(clock, font=fc)
+    if battery_fresh() and BATTERY["pct"] <= CFG.get("battery_warn_percent", 20) and not BATTERY["chg"]:
+        cm = T("charge", "ga" if now.minute % 2 else "en")
+        fcm = font(S(20), True)
+        dr.text((right - dr.textlength(clock, font=fc) - S(18), cy), cm, font=fcm, fill=0, anchor="rm")
+        limit = right - dr.textlength(clock, font=fc) - S(18) - dr.textlength(cm, font=fcm)
 
+    ff = font(S(22))
+    text = STATUS.get("text", "")
+    tx = S(16)
+    if text.startswith("TFI"):                 # never the word "TFI": the logo, or nothing
+        text = text[3:].lstrip(" ·")
+        problem = "stale" in text or "timetable only" in text or "!" in text
+        logo = None if problem else footer_logo(footer - S(14))
+        if logo is not None:                   # live TFI (incl. "Transit until" after a long press)
+            img.paste(logo, (S(16), fy + (footer - logo.height) // 2 + 1))
+            tx = S(16) + logo.width + S(12)
+        elif not problem and not text:
+            text = "TFI"                       # no logo file on the server
+    # the word "Transit" is drawn as the (mono) Transit logo
+    tlogo = footer_logo(footer - S(14), "transit")
+    parts = text.split("Transit") if tlogo is not None else [text]
+    for i, part in enumerate(parts):
+        if i and tx + tlogo.width < limit - S(24):
+            img.paste(tlogo, (tx, fy + (footer - tlogo.height) // 2 + 1))
+            tx += tlogo.width + S(10)
+        part = part.strip(" ·")
+        room = limit - S(24) - tx                  # stop short of the clock / "Charge me"
+        if part and room > S(30):
+            part = ellipsize(dr, part, ff, room)
+            dr.text((tx, fy + footer // 2), part, font=ff, fill=0, anchor="lm")
+            tx += dr.textlength(part, font=ff) + S(10)
     return img  # landscape; redraw() rotates it for the Kindle
 
 
@@ -776,6 +1185,7 @@ LAST = {"land": None, "rows": None}   # previous landscape image + (key, dir) pe
 ANIM_REQ = []                          # requested by touches: ("hslide", row, dir) / ("vslide", row)
 ANIMS = deque(maxlen=20)               # {"id", "t", "kindle": [(png, x, y, w, h, wave)], "land": [...]}
 ANIM_SEQ = {"n": 0}
+ROW_BUSY = {}                          # row -> epoch until its current animation is done
 PULSE = {}                             # row -> last pulse epoch
 
 
@@ -813,25 +1223,36 @@ def slide_frames(old, new, axis, direction, steps):
     return out
 
 
+def invert(img):
+    return ImageOps.invert(img.convert("L"))
+
+
 def fade(img, a):
     """Lighten dark pixels toward white: a=0 unchanged, a=1 white."""
     return img.point(lambda p: int(255 - (255 - p) * (1 - a)))
 
 
-def add_anim(box, frames, final, ms=180, wave="DU"):
-    """box in landscape px; frames = fast B/W frames; final = clean last frame."""
+def add_anim(box, frames, final, ms=180, wave="DU", final_wave="AUTO"):
+    """box in landscape px; frames = images, or (image, wave, ms) for per-frame control;
+    final = clean last frame."""
     x0, y0, x1, y1 = box
     rot = CFG.get("rotate", 0)
     LW, LH = landscape_size()
     px, py, pw, ph = land_to_portrait_box(x0, y0, x1, y1)
     kindle, land = [], []
-    for img, wave in [(f, wave) for f in frames] + [(final, "AUTO")]:
+    items = [f if isinstance(f, tuple) else (f, wave, ms) for f in frames] + [(final, final_wave, 0)]
+    for img, wv, fms in items:
         b1 = io.BytesIO()
         (img.rotate(rot, expand=True) if rot else img).save(b1, "PNG")
-        kindle.append((b1.getvalue(), px, py, pw, ph, wave))
-        land.append((_png(img), x0 / LW, y0 / LH, (x1 - x0) / LW, (y1 - y0) / LH))
+        kindle.append((b1.getvalue(), px, py, pw, ph, wv, fms))
+        land.append((_png(img), x0 / LW, y0 / LH, (x1 - x0) / LW, (y1 - y0) / LH, fms))
     ANIM_SEQ["n"] += 1
     ANIMS.append({"id": ANIM_SEQ["n"], "t": time.time(), "kindle": kindle, "land": land, "ms": ms})
+    # how long the Kindle will be busy playing it (frame times + ~0.2 s per e-ink redraw)
+    busy = sum(f[6] for f in kindle) / 1000 + 0.2 * len(kindle)
+    for r, (y0, y1) in enumerate(GEOM.get("rows", [])):
+        if y0 <= (box[1] + box[3]) / 2 < y1:
+            ROW_BUSY[r] = max(ROW_BUSY.get(r, 0), time.time() + busy)
 
 
 def _png(img):
@@ -856,10 +1277,30 @@ def make_anims(old_land, new_land, rows):
         y0, y1 = GEOM["rows"][r]
         box = (0, y0 + 2, LW, y1 - 2)
         o, n = old_land.crop(box), new_land.crop(box)
+        if req[0] == "eta":
+            x0 = GEOM["col2"][0]
+            ebox = (x0, y0 + S_(12), LW - S_(12), y1 - S_(12))
+            cur = new_land.crop(ebox)
+            if req[2].get("ok"):
+                add_anim(ebox, fade_swap_frames(cur, eta_box(cur.size, req[2])), cur, final_wave="FLASH")
+            else:
+                add_anim(ebox, transfer_frames(cur, req[2]), cur, final_wave="FLASH")
+            touched.add(r)
+            PULSE[r] = time.time()
+            continue
+        if req[0] == "transfer":
+            x0, x1 = GEOM["col2r"][r]
+            tbox = (x0, y0 + S_(12), x1, y1 - S_(12))
+            cur = new_land.crop(tbox)
+            add_anim(tbox, transfer_frames(cur, req[2]), cur, final_wave="FLASH")
+            touched.add(r)
+            PULSE[r] = time.time()
+            continue
+        clean = "GL16"                         # no flash (the black blink) at the end of a slide
         if req[0] == "hslide":
-            add_anim(box, slide_frames(o, n, "x", req[2], steps), n)
+            add_anim(box, slide_frames(o, n, "x", req[2], steps), n, final_wave=clean)
         else:
-            add_anim(box, slide_frames(o, n, "y", -1, steps), n)
+            add_anim(box, slide_frames(o, n, "y", -1, steps), n, final_wave=clean)
         touched.add(r)
         PULSE[r] = time.time()
     prev_rows = LAST["rows"] or []
@@ -869,7 +1310,7 @@ def make_anims(old_land, new_land, rows):
         if CFG["lines"].get(rows[r]["key"], {}).get("type") == "luas":
             continue                                   # no Due roll on the Luas row
         same_row = r < len(prev_rows) and prev_rows[r][:2] == (rows[r]["key"], rows[r]["dir"])
-        x0, x1 = GEOM["col2"]
+        x0, x1 = GEOM["col2r"][r]
         box = (x0, y0 + S_(12), x1, y1 - S_(12))
         o, n = old_land.crop(box), new_land.crop(box)
         if GEOM["due"][r] and same_row and not prev_rows[r][2]:   # just became Due -> roll up
@@ -886,7 +1327,7 @@ def build_pulses(land):
     """Continuous 'breathing' for Due minutes and for buses < N stops away. The
     Kindle/browser loop these frames between updates; keys change when content does."""
     import hashlib
-    levels = [0.3, 0.55, 0.75, 0.55, 0.3, 0.0]   # last = clean original
+    levels = CFG.get("pulse_levels", [0.5, 0.0])   # fade amounts; last = clean original
     LW, LH = landscape_size()
     rot = CFG.get("rotate", 0)
     now_keys = []
@@ -894,7 +1335,7 @@ def build_pulses(land):
     for r, (y0, y1) in enumerate(GEOM["rows"]):
         if r < len(keys_by_row) and CFG["lines"].get(keys_by_row[r], {}).get("type") == "luas":
             continue                                   # no pulsing on the Luas row
-        for kind, flag, col, phase in (("due", GEOM["due"], GEOM["col2"], 0),
+        for kind, flag, col, phase in (("due", GEOM["soon"], GEOM["col2r"][r], 0),
                                        ("near", GEOM["near"], GEOM["col3"], 0)):   # same beat
             if not flag[r]:
                 continue
@@ -902,7 +1343,7 @@ def build_pulses(land):
             crop = land.crop(box)
             key = hashlib.md5(crop.tobytes() + repr((box, kind)).encode()).hexdigest()[:10]
             if key not in PULSES:
-                frames = [fade(crop, a) for a in levels]
+                frames = [invert(crop), crop]          # inverted, then normal
                 PULSES[key] = {
                     "kindle": [_png(f.rotate(rot, expand=True) if rot else f) for f in frames],
                     "land": [_png(f) for f in frames],
@@ -915,17 +1356,18 @@ def build_pulses(land):
         del PULSES[k]
 
 
-def pause_steps():
-    return max(0, round(CFG.get("pulse_pause_ms", 2000) / CFG.get("due_pulse_frame_ms", 380)))
+def invert_ms():
+    """(inverted ms, normal ms) for one cycle of the Due / near-stop flash."""
+    return int(CFG.get("invert_seconds", 1.5) * 1000), int(CFG.get("normal_seconds", 5) * 1000)
 
 
 def pulse_lines():
-    ms = CFG.get("due_pulse_frame_ms", 380)
+    inv, norm = invert_ms()
     out = []
     for k in PULSE_NOW:
         p = PULSES[k]
         x, y, w, h = p["box"]
-        out.append(f"pulse {k} {len(p['kindle'])} {x} {y} {w} {h} {ms * 1000} {p['phase']} {pause_steps()}\n")
+        out.append(f"pulse {k} {len(p['kindle'])} {x} {y} {w} {h} {inv * 1000} {p['phase']} {norm * 1000}\n")
     return "".join(out)
 
 
@@ -936,11 +1378,82 @@ def offline_banner():
     img = Image.new("L", (LW, fh), 255)
     dr = ImageDraw.Draw(img)
     dr.rectangle((0, 0, LW - 1, fh - 1), fill=0)
-    dr.text((S_(16), fh // 2), "⚠ Offline – times may be out of date · As líne", font=font(S_(22), True),
+    dr.text((S_(16), fh // 2), "Offline – times may be out of date · As líne", font=font(S_(22), True),
             fill=255, anchor="lm")
     rot = CFG.get("rotate", 0)
     x, y, w, h = land_to_portrait_box(0, LH - fh, LW, LH)
     return _png(img.rotate(rot, expand=True) if rot else img), f"{x} {y}\n"
+
+
+def transfer_box(size, res, lang):
+    """The minutes box showing the wait for the connecting bus."""
+    W, H = size
+    img = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(img)
+    big = str(res["wait"])
+    fb = font(S_(104), True)
+    fsup, fu = font(S_(30), True), font(S_(26))
+    label = res.get("label", "") + ("" if res.get("live") else "?")
+    unit = T("wait", lang)
+    side = max(dr.textlength(label, font=fsup), dr.textlength(unit, font=fu))
+    bw_ = dr.textlength(big, font=fb)
+    x = W / 2 - (bw_ + S_(6) + side) / 2
+    base = H / 2 + S_(30)                      # same baseline as the board's minutes
+    dr.text((x, base), big, font=fb, fill=0, anchor="ls")
+    bb = dr.textbbox((x, base), big, font=fb, anchor="ls")
+    dr.text((bb[2] + S_(6), bb[1]), label, font=fsup, fill=0, anchor="lt")
+    dr.text((bb[2] + S_(6), base), unit, font=fu, fill=0, anchor="ls")
+    return img
+
+
+def x_overlay(img, grey):
+    out = img.copy()
+    dr = ImageDraw.Draw(out)
+    W, H = out.size
+    m = S_(18)
+    for a, b in (((m, m), (W - m, H - m)), ((m, H - m), (W - m, m))):
+        dr.line((a, b), fill=255, width=S_(16))
+        dr.line((a, b), fill=grey, width=S_(8))
+    return out
+
+
+def eta_box(size, res, lang=None):
+    """Minutes+stops area showing the arrival time at the chosen stop."""
+    lang = lang or cur_lang()
+    W, H = size
+    img = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(img)
+    t = res["eta"].strftime("%H:%M")
+    fb = fit_font(dr, t, W * 0.55, S_(96))
+    lab = T("eta", lang) + ("" if res.get("live") else "?")
+    sub = f"{res['mins']} {T('min', lang)}"
+    fl, fs = font(S_(26), True), font(S_(26))
+    tw = dr.textlength(t, font=fb)
+    side = max(dr.textlength(lab, font=fl), dr.textlength(sub, font=fs))
+    x = W / 2 - (tw + S_(12) + side) / 2
+    base = H * 0.62
+    dr.text((x, base), t, font=fb, fill=0, anchor="ls")
+    bb = dr.textbbox((x, base), t, font=fb, anchor="ls")
+    dr.text((bb[2] + S_(12), bb[1]), lab, font=fl, fill=0, anchor="lt")
+    dr.text((bb[2] + S_(12), base), sub, font=fs, fill=0, anchor="ls")
+    name = ellipsize(dr, res["name"], font(S_(24)), W - S_(20))
+    dr.text((W / 2, H - S_(6)), name, font=font(S_(24)), fill=0, anchor="mb")
+    return img
+
+
+def fade_swap_frames(cur, other):
+    """Show `other` inverted for the hold time; the clean final frame puts `cur` back."""
+    hold = int(CFG.get("transfer_hold_seconds", 5) * 1000)
+    return [(invert(other), "FLASH", hold)]
+
+
+def transfer_frames(cur, res):
+    """Fade out -> connection wait (held) -> fade back; or a pulsing X if no connection."""
+    hold = int(CFG.get("transfer_hold_seconds", 5) * 1000)
+    if not res.get("ok"):                      # no connection: inverted box with an X, briefly
+        return [(invert(x_overlay(cur, 0)), "FLASH", 2000)]
+    lang = cur_lang()
+    return [(invert(transfer_box(cur.size, res, lang)), "FLASH", hold)]
 
 
 def S_(n):
@@ -954,8 +1467,8 @@ def anim_lines(since):
     for a in ANIMS:
         if a["id"] > since and time.time() - a["t"] < 25:
             out.append(f"anim {a['id']} {len(a['kindle'])}\n")
-            for i, (_png_, x, y, w, h, wave) in enumerate(a["kindle"]):
-                out.append(f"f {i} {x} {y} {w} {h} {wave} {a.get('ms', 180) * 1000}\n")
+            for i, (_png_, x, y, w, h, wave, fms) in enumerate(a["kindle"]):
+                out.append(f"f {i} {x} {y} {w} {h} {wave} {int(fms) * 1000}\n")
     return "".join(out)
 
 
@@ -964,12 +1477,87 @@ CUR = {"v": 0, "png": b"", "json": b"{}"}
 LOCK = threading.RLock()
 
 
+# ==========================================================================
+# Night sleep (default 02:00-06:00): no API calls, Kindle turns Wi-Fi off
+# ==========================================================================
+SLEEP = {"v": -1}          # board version that shows the sleep screen
+
+
+def _hm(t):
+    h, m = (int(x) for x in t.split(":"))
+    return h * 60 + m
+
+
+def sleep_window(now):
+    """Wake-up datetime if `now` is inside the configured sleep window, else None."""
+    sl = CFG.get("sleep", {"from": "02:00", "to": "06:00"})
+    if not sl:
+        return None
+    a, b = _hm(sl["from"]), _hm(sl["to"])
+    t = now.hour * 60 + now.minute
+    inside = a <= t < b if a < b else (t >= a or t < b)
+    if not inside:
+        return None
+    wake = now.replace(hour=b // 60, minute=b % 60, second=0, microsecond=0)
+    return wake if wake > now else wake + timedelta(days=1)
+
+
+def asleep(now):
+    """Wake time if the board should be asleep now (not when woken by a tap)."""
+    if time.time() < UI.get("wake_until", 0):
+        return None
+    return sleep_window(now)
+
+
+def wake_up(reason):
+    mins = CFG.get("wake_minutes", 10)
+    UI["wake_until"] = time.time() + mins * 60
+    log.info("woken by %s for %d min", reason, mins)
+
+
+def render_sleep(now, wake):
+    """Night page: just the logo, centred (logo.png next to this script)."""
+    LW, LH = landscape_size()
+    S = S_
+    img = Image.new("L", (LW, LH), 255)
+    dr = ImageDraw.Draw(img)
+    GEOM.update(rows=[], due=[], soon=[], near=[], col2r=[])
+    fy = LH - S(44)
+    path = CFG.get("sleep_logo", os.path.join(HERE, "logo.png"))
+    try:
+        logo = Image.open(path)
+        if logo.mode in ("RGBA", "LA", "P"):
+            logo = logo.convert("RGBA")
+            bg = Image.new("RGBA", logo.size, (255, 255, 255, 255))
+            bg.alpha_composite(logo)
+            logo = bg
+        logo = logo.convert("L")
+        top, bottom = 0, fy                     # centred in the space above the footer
+        side = int(min(bottom - top, S(250)) * CFG.get("sleep_logo_scale", 0.75))
+        k = side / max(logo.size)
+        logo = logo.resize((max(1, round(logo.width * k)), max(1, round(logo.height * k))), Image.LANCZOS)
+        img.paste(logo, ((LW - logo.width) // 2, top + (bottom - top - logo.height) // 2))
+    except OSError:
+        pass                                     # no logo file - just the text
+    dr.line((0, fy, LW, fy), fill=0, width=S(2))
+    dr.text((S(16), fy + S(22)), "Tap to wake", font=font(S(20)), fill=0, anchor="lm")
+    if battery_fresh():
+        draw_battery(dr, LW - S(16), fy + S(22), S)
+    return img
+
+
 def redraw(now=None):
     now = now or now_local()
     with LOCK:
         maybe_reset()
-        rows = board_data(now)
-        land = render(rows, now)
+        wake = asleep(now)
+        if wake:
+            rows = []
+            land = render_sleep(now, wake)
+            ANIM_REQ.clear()
+        else:
+            rows = board_data(now)
+            land = render(rows, now)
         try:
             make_anims(LAST["land"], land, rows)
         except Exception:
@@ -987,6 +1575,7 @@ def redraw(now=None):
         if prev is None or ImageChops.difference(prev, img).getbbox():
             CUR["v"] += 1
             HIST[CUR["v"]] = img
+            SLEEP["v"] = CUR["v"] if wake else -1
             for v in [v for v in HIST if v < CUR["v"] - 6]:
                 del HIST[v]
             buf = io.BytesIO()
@@ -994,6 +1583,17 @@ def redraw(now=None):
             CUR["png"] = buf.getvalue()
         CUR["json"] = json.dumps({
             "version": CUR["v"], "now": now.isoformat(timespec="seconds"), "status": STATUS["text"],
+            "timetable": {"built": STATIC.built, "age_days": round(timetable_age_days(), 1),
+                          "last_update": TIMETABLE["last_ok"], "last_error": TIMETABLE["last_error"]},
+            "asleep": bool(asleep(now)),
+            "battery": {"percent": BATTERY["pct"], "charging": BATTERY["chg"], "seen": int(BATTERY["t"]) or None},
+            "data": {"nta_keys": len(NTA.get("key_next", [])) or None,
+                     "arrivals_fetched": FEEDS.get("tu_at").isoformat(timespec="seconds") if FEEDS.get("tu_at") else None,
+                     "positions_fetched": FEEDS.get("veh_at").isoformat(timespec="seconds") if FEEDS.get("veh_at") else None,
+                     "transit_fetched": {g: datetime.fromtimestamp(c[0], TZ).isoformat(timespec="seconds")
+                                         for g, c in TRANSIT_CACHE.items()},
+                     "luas_fetched": {k: datetime.fromtimestamp(c[0], TZ).isoformat(timespec="seconds")
+                                      for k, c in LUAS_CACHE.items()}},
             "rows": [{"line": r["key"], "direction": CFG["lines"][r["key"]]["directions"][r["dir"]]["en"],
                       "departures": [{**x, "eta": x["eta"].isoformat(timespec="seconds"),
                                       "sched": x["sched"].isoformat(timespec="seconds")} for x in r["deps"][:5]]}
@@ -1049,6 +1649,10 @@ def update_reply(have, anim_since=-1):
     with LOCK:
         v = CUR["v"]
         anims = anim_lines(anim_since) + pulse_lines()
+        now = now_local()
+        wake = asleep(now)
+        if wake and v == SLEEP["v"]:
+            anims += f"sleep {max(1, int((wake - now).total_seconds()))}\n"
         if have == v:
             return f"same {v}\n" + anims
         old, new = HIST.get(have), HIST.get(v)
@@ -1083,6 +1687,10 @@ def touch_to_landscape(x, y):
 
 def handle_touch(q):
     g = q.get("g", [""])[0]
+    if asleep(now_local()):
+        wake_up("touch")
+        redraw()
+        return
     f = lambda k: float(q.get(k, ["0"])[0])
     LW, LH = landscape_size()
     row_h = (LH - 44 * LH / 600) / len(CFG["rows"])
@@ -1093,19 +1701,45 @@ def handle_touch(q):
         lx0, ly0 = touch_to_landscape(f("x0"), f("y0"))
         lx1, ly1 = touch_to_landscape(f("x1"), f("y1")) if "x1" in q else (lx0, ly0)
     row = int(ly0 // row_h)
+    if row >= len(CFG["rows"]) and g == "lpress":
+        log.info("long press on footer - telling the Kindle to stop the board")
+        return "stop"
     if not 0 <= row < len(CFG["rows"]):
         return
     now = now_local()
     UI["last_touch"] = time.time()
-    if g == "swipe":
+    LANG["hold_until"] = time.time() + 10     # keep the language on screen during this interaction
+    if "lx0" in q and ROW_BUSY.get(row, 0) > time.time() and g != "tap":   # browser preview only
+        log.info("touch %s on row %d ignored - animation still playing", g, row)
+        return
+    if g == "swipe" and abs(ly1 - ly0) > abs(lx1 - lx0) and CFG["rows"][row].get("alt"):
+        UI["alt"][row] = not UI["alt"].get(row)           # swipe down: LUAS/116 <-> L25
+        ANIM_REQ.append(("vslide", row))
+    elif g == "swipe" and abs(ly1 - ly0) > abs(lx1 - lx0):  # swipe up/down: ETA to a stop
+        key = row_line(row, now)
+        e = next((e for e in CFG.get("etas", []) if e["line"] == key), None)
+        res = eta_result(key, e.get("direction", 0), now) if e else None
+        if res is not None:
+            log.info("eta %s: %s", key, res)
+            ANIM_REQ.append(("eta", row, res))
+    elif g == "swipe":
         if abs(lx1 - lx0) > abs(ly1 - ly0):
             key = row_line(row, now)
-            n = len(CFG["lines"][key]["directions"])
-            UI["dir"][key] = (cur_dir(key) + (1 if lx1 > lx0 else -1)) % n
-            ANIM_REQ.append(("hslide", row, 1 if lx1 > lx0 else -1))
-    elif g == "dtap" and CFG["rows"][row].get("alt"):
-        UI["alt"][row] = not UI["alt"].get(row)
-        ANIM_REQ.append(("vslide", row))
+            ok = shown_dirs(key)
+            if len(ok) > 1:                              # nothing to flip to if only one is shown
+                i = ok.index(cur_dir(key)) if cur_dir(key) in ok else 0
+                UI["dir"][key] = ok[(i + (1 if lx1 > lx0 else -1)) % len(ok)]
+                ANIM_REQ.append(("hslide", row, 1 if lx1 > lx0 else -1))
+    elif g == "dtap":
+        key = row_line(row, now)
+        if CFG["lines"][key].get("type") == "luas":
+            res = luas_transfer_best(now)
+        else:   # e.g. 11 -> S4, whichever way the row is showing
+            t = next((t for (k, d_), t in STATIC.transfers.items() if k == key and not t.get("to_luas")), None)
+            res = transfer_result(key, t["direction"], now) if t else None
+        if res is not None:
+            log.info("transfer check %s: %s", key, res)
+            ANIM_REQ.append(("transfer", row, res, key))
     elif g == "lpress":
         key = row_line(row, now)
         line = CFG["lines"][key]
@@ -1115,7 +1749,7 @@ def handle_touch(q):
             BOOST[gid] = time.time() + CFG["transit"].get("boost_minutes", 10) * 60
             log.info("Transit boost for %s (%s) until %s", key, gid,
                      datetime.fromtimestamp(BOOST[gid], TZ).strftime("%H:%M"))
-            transit_try(gid, now)
+            transit_try(gid, now, gap=CFG["transit"].get("max_age_seconds", 90))
             update_status(now)
     log.info("touch %s row %d -> %s", g, row, UI)
     redraw(now)
@@ -1145,10 +1779,10 @@ def update_status(now):
         text = f"TFI · stale since {ok:%H:%M}"
     until = max(BOOST.values(), default=0)
     if until > time.time():
-        tag = "Transit until " + datetime.fromtimestamp(until, TZ).strftime("%H:%M")
+        tag = "Transit - " + datetime.fromtimestamp(until, TZ).strftime("%H:%M")
         text = tag if src == "Transit" else text + " · " + tag
     if STATUS.get("errs"):
-        text += " · ⚠ " + ", ".join(STATUS["errs"])
+        text += " · ! " + ", ".join(STATUS["errs"])
     STATUS["text"] = text
 
 
@@ -1175,6 +1809,18 @@ def watchdog():
 
 def poll_once(nta_key, transit_key, budget):
     interval = CFG.get("poll_seconds", 30)
+    if asleep(now_local()):
+        HEARTBEAT["t"] = time.time()
+        STATUS["errs"] = []
+        try:
+            redraw()
+        except Exception:
+            log.exception("render failed")
+        for _ in range(30):                     # check once a second for a wake-up tap
+            if not asleep(now_local()):
+                break
+            time.sleep(1)
+        return
     if True:
         t0 = time.monotonic()
         HEARTBEAT["t"] = time.time()
@@ -1185,7 +1831,7 @@ def poll_once(nta_key, transit_key, budget):
         shown = displayed()
         for _k, line, d in shown:
             if (line.get("type") == "luas" and d.get("luas_stop") and d["luas_stop"] != "CHANGE_ME"
-                    and time.time() - LUAS_CACHE.get(d["luas_stop"], (0,))[0] >= CFG.get("luas_refresh_seconds", 120)):
+                    and time.time() - LUAS_CACHE.get(d["luas_stop"], (0,))[0] >= CFG.get("luas_refresh_seconds", 61)):
                 try:
                     luas_fetch(d["luas_stop"])
                 except Exception as e:
@@ -1199,6 +1845,8 @@ def poll_once(nta_key, transit_key, budget):
                 if e:
                     errs.append(e)
         now = now_local()
+        if timetable_age_days() > 14:
+            errs.append("old timetable")
         STATUS["errs"] = errs
         update_status(now)
         try:
@@ -1213,39 +1861,50 @@ def poll_once(nta_key, transit_key, budget):
 # ==========================================================================
 # HTTP
 # ==========================================================================
-PREVIEW = b"""<!doctype html><meta name=viewport content="width=device-width"><title>Bus board</title>
+PREVIEW = b"""<!doctype html><meta name=viewport content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"><title>Bus board</title>
+<style>*{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+canvas{touch-action:none}</style>
 <body style="margin:0;background:#777;display:grid;place-items:center;min-height:100vh;font-family:sans-serif;color:#fff">
 <canvas id=c style="max-height:85vh;max-width:95vw;box-shadow:0 2px 12px #0006;cursor:pointer;touch-action:none;background:#fff"></canvas>
-<p style="text-align:center">Drag left/right on a row: other direction &middot; Double-click the bottom row: LUAS/116 &harr; L25
-&middot; Hold a bus row: Transit for 10 min &middot; <a style="color:#fff" href="/board.json">board.json</a></p>
+<p style="text-align:center">Drag left/right on a row: other direction &middot; Drag up/down (or scroll) on the bottom row: LUAS/116 &harr; L25, on 47 Poolbeg / 11 Phoenix Pk: arrival time
+&middot; Double-click: connection check &middot; Hold a bus row: Transit for 10 min &middot; <a style="color:#fff" href="/board.json">board.json</a></p>
 <script>
 const c=document.getElementById('c'),x=c.getContext('2d');let upto=-1,busy=false;
 const load=s=>new Promise(r=>{const i=new Image();i.onload=()=>r(i);i.src=s});
 async function full(){if(busy)return;const i=await load('/landscape.png?'+Date.now());if(busy)return;
  if(c.width!==i.width){c.width=i.width;c.height=i.height}x.drawImage(i,0,0)}
 const sleep=m=>new Promise(r=>setTimeout(r,m));
-async function anims(){const j=await (await fetch('/panim?since='+upto)).json();
- if(upto<0){upto=j.upto;return}upto=j.upto;if(!j.anims.length)return;busy=true;
+async function anims(force){const j=await (await fetch('/panim?since='+upto)).json();
+ if(upto<0){upto=j.upto;if(force)full();return}upto=j.upto;if(!j.anims.length){if(force)full();return}busy=true;
  for(const fr of j.anims){const imgs=await Promise.all(fr.map(f=>load(f.src)));
   for(let k=0;k<fr.length;k++){const f=fr[k];x.drawImage(imgs[k],f.x*c.width,f.y*c.height,f.w*c.width,f.h*c.height);await sleep(f.ms||180)}}
  busy=false;full()}
-let pulses=[],pimgs={},step=0,pms=380,ptimer=null,ppause=0;
-async function getPulses(){const j=await (await fetch('/pulses')).json();pulses=j.pulses;ppause=j.pause||0;
+let pulses=[],pimgs={},pinv=1500,pnorm=5000,pshown={};
+async function getPulses(){const j=await (await fetch('/pulses')).json();pulses=j.pulses;pinv=j.inv;pnorm=j.norm;
  for(const p of pulses)if(!pimgs[p.key])pimgs[p.key]=await Promise.all([...Array(p.n).keys()].map(i=>load(`/pframe?key=${p.key}&i=${i}&land=1`)));
- if(j.ms!==pms||!ptimer){pms=j.ms;clearInterval(ptimer);ptimer=setInterval(tick,pms)}}
-function tick(){if(busy||!c.width)return;step++;for(const p of pulses){const fr=pimgs[p.key];if(!fr)continue;
- const k=(step+p.phase)%(p.n+ppause);if(k>=p.n)continue;
+ }
+function tick(){if(busy||!c.width)return;for(const p of pulses){const fr=pimgs[p.key];if(!fr)continue;
+ const k=(Date.now()%(pinv+pnorm))<pinv?0:1;if(pshown[p.key]===k)continue;pshown[p.key]=k;
  x.drawImage(fr[k],p.x*c.width,p.y*c.height,p.w*c.width,p.h*c.height)}}
-full();anims();getPulses();setInterval(full,10000);setInterval(anims,1500);setInterval(getPulses,3000);
+full();anims();getPulses();setInterval(tick,200);setInterval(full,10000);setInterval(anims,1500);setInterval(getPulses,3000);
 const pt=e=>{const q=c.getBoundingClientRect();return[(e.clientX-q.left)/q.width,(e.clientY-q.top)/q.height]};
-const touch=u=>fetch(u).then(()=>anims());
+const touch=u=>fetch(u).then(()=>anims(true));
 let d=null,lp=null,fired=false;
-c.addEventListener('pointerdown',e=>{d=pt(e);fired=false;clearTimeout(lp);
- lp=setTimeout(()=>{fired=true;touch(`/touch?g=lpress&lx0=${d[0]}&ly0=${d[1]}`)},700)});
+c.addEventListener('pointerdown',e=>{try{c.setPointerCapture(e.pointerId)}catch(_){};d=pt(e);fired=false;clearTimeout(lp);
+ lp=setTimeout(()=>{fired=true;touch(`/touch?g=lpress&lx0=${d[0]}&ly0=${d[1]}`)},3000)});
 c.addEventListener('pointermove',e=>{if(d){const m=pt(e);if(Math.hypot(m[0]-d[0],m[1]-d[1])>0.02)clearTimeout(lp)}});
+let lastTap=null;
 c.addEventListener('pointerup',e=>{clearTimeout(lp);if(!d||fired){d=null;return}const u=pt(e);
- if(Math.abs(u[0]-d[0])>0.08)touch(`/touch?g=swipe&lx0=${d[0]}&ly0=${d[1]}&lx1=${u[0]}&ly1=${u[1]}`);d=null});
-c.addEventListener('dblclick',e=>{const p=pt(e);touch(`/touch?g=dtap&lx0=${p[0]}&ly0=${p[1]}`)});
+ if(Math.abs(u[0]-d[0])>0.06||Math.abs(u[1]-d[1])>0.05){touch(`/touch?g=swipe&lx0=${d[0]}&ly0=${d[1]}&lx1=${u[0]}&ly1=${u[1]}`);lastTap=null}
+ else{const t=Date.now();
+  if(lastTap&&t-lastTap.t<400&&Math.hypot(u[0]-lastTap.p[0],u[1]-lastTap.p[1])<0.06){touch(`/touch?g=dtap&lx0=${u[0]}&ly0=${u[1]}`);lastTap=null}
+  else lastTap={t,p:u}}
+ d=null});
+c.addEventListener('pointercancel',()=>{clearTimeout(lp);d=null});
+c.addEventListener('contextmenu',e=>e.preventDefault());
+document.addEventListener('dblclick',e=>e.preventDefault());
+let wheelT=0;c.addEventListener('wheel',e=>{e.preventDefault();if(Math.abs(e.deltaY)<4||Date.now()-wheelT<800)return;wheelT=Date.now();
+ const p=pt(e);touch(`/touch?g=swipe&lx0=${p[0]}&ly0=${p[1]}&lx1=${p[0]}&ly1=${p[1]+0.15}`)},{passive:false});
 </script>"""
 
 
@@ -1262,6 +1921,11 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         have = int(q.get("have", ["-1"])[0] or -1)
+        if "bat" in q:
+            record_battery(q)
+        if "wake" in q and asleep(now_local()):
+            wake_up("Kindle tap")
+            redraw()
         if u.path == "/board.png":
             with LOCK:
                 img = HIST.get(int(q["v"][0])) if "v" in q else None
@@ -1290,8 +1954,9 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/update":
             self._send(update_reply(have, int(q.get("anim", ["-1"])[0] or -1)).encode(), "text/plain")
         elif u.path == "/touch":
-            handle_touch(q)
-            self._send(update_reply(have, int(q.get("anim", ["-1"])[0] or -1)).encode(), "text/plain")
+            extra = handle_touch(q) == "stop"
+            reply = update_reply(have, int(q.get("anim", ["-1"])[0] or -1))
+            self._send((reply + ("stop\n" if extra else "")).encode(), "text/plain")
         elif u.path == "/frame":
             aid, i = int(q["id"][0]), int(q["i"][0])
             a = next((a for a in ANIMS if a["id"] == aid), None)
@@ -1311,7 +1976,7 @@ class Handler(BaseHTTPRequestHandler):
                 lst = [{"key": k, "n": len(PULSES[k]["land"]), "phase": PULSES[k]["phase"],
                         "x": PULSES[k]["lbox"][0], "y": PULSES[k]["lbox"][1],
                         "w": PULSES[k]["lbox"][2], "h": PULSES[k]["lbox"][3]} for k in PULSE_NOW]
-            self._send(json.dumps({"ms": CFG.get("due_pulse_frame_ms", 380), "pause": pause_steps(),
+            self._send(json.dumps({"inv": invert_ms()[0], "norm": invert_ms()[1],
                                    "pulses": lst}).encode(),
                        "application/json")
         elif u.path == "/panim":  # browser preview animations
@@ -1321,8 +1986,8 @@ class Handler(BaseHTTPRequestHandler):
                 for a in list(ANIMS):
                     if a["id"] > since and time.time() - a["t"] < 25:
                         out["anims"].append([{"src": "data:image/png;base64," + base64.b64encode(png).decode(),
-                                              "x": x, "y": y, "w": w, "h": h, "ms": a.get("ms", 180)}
-                                             for png, x, y, w, h in a["land"]])
+                                              "x": x, "y": y, "w": w, "h": h, "ms": fms}
+                                             for png, x, y, w, h, fms in a["land"]])
             self._send(json.dumps(out).encode(), "application/json")
         elif u.path == "/tile":
             g = lambda k: int(q[k][0])
@@ -1334,6 +1999,14 @@ class Handler(BaseHTTPRequestHandler):
             buf = io.BytesIO()
             img.crop((g("x"), g("y"), g("x") + g("w"), g("y") + g("h"))).save(buf, "PNG")
             self._send(buf.getvalue(), "image/png")
+        elif u.path == "/battery":
+            self._send(battery_page(), "text/html")
+        elif u.path == "/battery.csv":
+            try:
+                with open(BATTERY_LOG, "rb") as f:
+                    self._send(f.read(), "text/csv")
+            except OSError:
+                self._send(b"time,percent,charging\n", "text/csv")
         elif u.path == "/board.json":
             self._send(CUR["json"], "application/json")
         elif u.path == "/":
@@ -1345,10 +2018,88 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+PATHS = {}
+
+
 def load(config_path=None, static_path=None):
     global CFG, STATIC
-    CFG = json.load(open(config_path or os.path.join(HERE, "config.json")))
-    STATIC = Static(static_path or os.path.join(HERE, "static.json"))
+    PATHS["config"] = config_path or os.path.join(HERE, "config.json")
+    PATHS["static"] = static_path or os.path.join(HERE, "static.json")
+    CFG = json.load(open(PATHS["config"]))
+    STATIC = Static(PATHS["static"])
+
+
+# ==========================================================================
+# Weekly timetable refresh (TFI publishes changes every few weeks)
+# ==========================================================================
+TIMETABLE = {"last_try": 0, "last_ok": None, "last_error": None}
+
+
+def timetable_age_days():
+    try:
+        return (datetime.now() - datetime.fromisoformat(STATIC.built)).total_seconds() / 86400
+    except (TypeError, ValueError, AttributeError):
+        return 999
+
+
+def rebuild_timetable(zip_path=None):
+    """Run build_static.py into a new file, check it loads, then swap it in."""
+    global STATIC
+    path = PATHS["static"]
+    new = path + ".new"
+    log.info("timetable: downloading and rebuilding (takes a few minutes)")
+    cmd = [sys.executable, os.path.join(HERE, "build_static.py"), "--config", PATHS["config"], "--out", new]
+    if zip_path:
+        cmd += ["--zip", zip_path]
+    if shutil.which("nice"):
+        cmd = ["nice", "-n", "10"] + cmd
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, cwd=HERE)
+    except subprocess.TimeoutExpired:
+        TIMETABLE["last_error"] = "timed out"
+        log.error("timetable: rebuild timed out")
+        return False
+    finally:
+        try:
+            os.remove(os.path.join(HERE, "GTFS_Realtime.zip"))      # 160 MB, not needed any more
+        except OSError:
+            pass
+    if r.returncode != 0:
+        TIMETABLE["last_error"] = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["failed"]
+        log.error("timetable: rebuild failed - keeping the old one\n%s", (r.stderr or r.stdout)[-1500:])
+        return False
+    try:
+        st = Static(new)
+        if not st.trips or not any(st.calls.values()):
+            raise ValueError("no trips for your lines")
+    except Exception as e:
+        TIMETABLE["last_error"] = str(e)
+        log.error("timetable: new file is no good (%s) - keeping the old one", e)
+        return False
+    if os.path.exists(path):
+        shutil.copy(path, path + ".prev")
+    os.replace(new, path)
+    with LOCK:
+        STATIC = st
+    TIMETABLE.update(last_ok=datetime.now(TZ).isoformat(timespec="minutes"), last_error=None)
+    log.info("timetable: updated - %d trips, built %s", len(st.trips), st.built)
+    return True
+
+
+def timetable_loop():
+    """Rebuild once it is ~a week old, at night (during the sleep window) when possible."""
+    while True:
+        time.sleep(600)
+        try:
+            age = timetable_age_days()
+            days = CFG.get("timetable_refresh_days", 7)
+            now = now_local()
+            quiet = sleep_window(now) is not None or 2 <= now.hour < 5 or age > days + 2
+            if age >= days - 0.5 and quiet and time.time() - TIMETABLE["last_try"] > 3 * 3600:
+                TIMETABLE["last_try"] = time.time()
+                rebuild_timetable()
+        except Exception:
+            log.exception("timetable refresh")
 
 
 def cmd_transit_stops(lat, lon):
@@ -1416,7 +2167,11 @@ def main():
         cmd_transit_setup()
         return
     load()
-    nta_key = os.environ.get("NTA_API_KEY")
+    nta_key = [k for k in [os.environ.get("NTA_API_KEY")] +
+               [os.environ.get(f"NTA_API_KEY_{i}") for i in range(2, 10)] if k]
+    if nta_key:
+        log.info("Using %d NTA key(s): one call every ~%ds", len(nta_key),
+                 max(60, CFG.get("nta_min_gap_seconds", 61)) // len(nta_key))
     if not nta_key:
         sys.exit("Set NTA_API_KEY (from developer.nationaltransport.ie)")
     transit_key = os.environ.get("TRANSIT_API_KEY")
@@ -1424,13 +2179,13 @@ def main():
     TCTX["key"], TCTX["budget"] = transit_key, budget
     if not transit_key:
         log.info("No TRANSIT_API_KEY - using TFI only")
-    built = datetime.fromisoformat(STATIC.built)
-    if datetime.now() - built > timedelta(days=10):
-        log.warning("static.json is %d days old - rerun build_static.py", (datetime.now() - built).days)
+    log.info("timetable is %.1f days old (refreshed automatically every %d days)",
+             timetable_age_days(), CFG.get("timetable_refresh_days", 7))
     STATUS["text"] = "Starting…"
     redraw()
     threading.Thread(target=poll_loop, args=(nta_key, transit_key, budget), daemon=True).start()
     threading.Thread(target=watchdog, daemon=True).start()
+    threading.Thread(target=timetable_loop, daemon=True).start()
     port = CFG.get("port", 8080)
     log.info("Serving on http://0.0.0.0:%d/", port)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
