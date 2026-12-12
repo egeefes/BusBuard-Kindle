@@ -5,20 +5,10 @@ Luas, drawn by a small Python server
 [http://busboard.egeefes.com:8080](http://busboard.egeefes.com:8080). 
 The Kindle only downloads pictures and sends touches; all the logic lives in `busboard.py`.
 
-```
-┌──────────────────┬───────────────┬──────────────┐
-│ 47               │   12 ⁵⁷  min  │  4 ³⁰ˢ stops │
-│ Poolbeg St       │               │              │
-├──────────────────┼───────────────┼──────────────┤
-│ 11               │   ...         │  ...         │
-│ Phoenix Park     │               │              │
-├──────────────────┼───────────────┼──────────────┤
-│ LUAS             │     6 ¹²  min                │   (no stops info: minutes
-│ Broombridge (N)  │                              │    get the full width, bigger)
-├──────────────────┴──────────────────────────────┤
-│ [TFI logo]                          17:12  ▮ 78%│
-└─────────────────────────────────────────────────┘
-```
+
+<img width="652" height="452" alt="image" src="https://github.com/user-attachments/assets/0c73cec2-8c9b-4022-a6e9-f7265aab117c" />
+<img width="652" height="452" alt="image" src="https://github.com/user-attachments/assets/b49864ab-00a9-4483-b97d-37d764f8905d" />
+<img width="652" height="452" alt="image" src="https://github.com/user-attachments/assets/2fa1deaf-0df1-4188-bd22-fbfc3d718fff" />
 
 ## What it shows
 
