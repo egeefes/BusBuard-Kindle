@@ -1,9 +1,9 @@
-# Bus board: Kindle e-ink departure board for Stillorgan
+# Bus board: Kindle e-ink departure board for Ireland
 
-A jailbroken **Kindle 8** on the wall shows live departures for stop 4460/444 and the
-Stillorgan Luas, drawn by a small Python server (Oracle Ubuntu VM,
-`http://busboard.egeefes.com:8080`). The Kindle only downloads pictures and sends touches;
-all the logic lives in `busboard.py`.
+A jailbroken **Kindle 8** on the wall shows live departures for your stop and the
+Luas, drawn by a small Python server 
+[http://busboard.egeefes.com:8080](http://busboard.egeefes.com:8080). 
+The Kindle only downloads pictures and sends touches; all the logic lives in `busboard.py`.
 
 ```
 ┌──────────────────┬───────────────┬──────────────┐
@@ -100,12 +100,6 @@ The service user must be able to write in the busboard folder
 The board uses **Lexend** (in `fonts/`, SIL Open Font License, see `fonts/OFL.txt`).
 To change it, put .ttf/.otf files in `fonts/` and set `"font_regular"` and `"font_bold"` in
 `config.json` to their file names (or full paths). If the files are missing it falls back to DejaVu Sans.
-
-### 116 (morning, Parnell Sq only)
-The bottom row shows the 116 only towards Parnell Sq, only between 05:00 and 12:00, and
-only when one is due within 60 minutes; otherwise it shows the Luas. Set per line in
-`config.json`: `"hide_directions": [1]` (never show the 2nd direction, swiping won't flip to it)
-and `"active_hours": ["05:00-12:00"]`.
 
 ### Footer logo
 When the board is on live TFI data the footer shows `tfi_logo.png` (put your own copy of the
